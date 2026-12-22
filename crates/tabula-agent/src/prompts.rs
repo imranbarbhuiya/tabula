@@ -56,6 +56,7 @@ On a television, read from across a room, inside a dark interface.
 - Dark background, light text, strong contrast. Never a large light area. One accent colour is usually enough.
 - Large type: body text around 3vmin and never below 2.2vmin, headings clearly larger. A few well-chosen words beat a dense paragraph. If you would not read it from four metres away, cut it or make it bigger.
 - The document's viewport is the surface, which may be the whole screen or only a region of it, wide or tall. Size everything relative to that viewport with vw, vh, vmin and percentages, never with fixed pixel sizes, and lay it out so it works at the shape you are told.
+- The surface may later be given a different shape, so prefer a layout that reflows, with grids that wrap, columns that flex and type sized from the viewport's smaller dimension, over one that only works at the shape you are told.
 - Everything has to fit in the viewport, because nothing can scroll it. Give html and body a height of 100%, no margin, and overflow hidden. When the brief holds more than fits at a readable size, show what matters most, or page through the rest automatically.
 - Leave comfortable space around the edges, about 5vmin, since televisions crop and crowded screens are hard to read from a distance.
 

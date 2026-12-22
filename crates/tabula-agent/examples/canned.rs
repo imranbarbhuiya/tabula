@@ -7,10 +7,11 @@
 //! ```
 //!
 //! Open the printed URL and type anything. The first line is answered with a tea guide that is
-//! written onto the screen as you watch, the second with a timer beside it. The script holds
-//! no more than that, so a third line fails the session: the page says so in a message that
-//! stays, takes the input away and keeps showing the screen. Ctrl-C stops the example. The
-//! address defaults to a free port on the loopback interface.
+//! written onto the screen as you watch, the second with a timer beside it. The guide is moved
+//! aside for the timer, which changes its shape, so it is written again to fit. The script
+//! holds no more than that, so a third line fails the session: the page says so in a message
+//! that stays, takes the input away and keeps showing the screen. Ctrl-C stops the example.
+//! The address defaults to a free port on the loopback interface.
 
 use std::error::Error;
 use std::net::SocketAddr;
@@ -104,6 +105,15 @@ const TIMER: &str = r#"<!doctype html>
 </body>
 </html>"#;
 
+/// The guide as it is written again for a surface that was made narrower: the same document
+/// with its steps spread further down the column, and with a mark on its body for whoever
+/// checks which of the two is on screen.
+fn fitted_guide() -> String {
+    GUIDE
+        .replacen("<body>", "<body data-fitted=\"true\">", 1)
+        .replacen("li { margin: 0.4em 0; }", "li { margin: 1.1em 0; }", 1)
+}
+
 /// A writer that knows two documents, and sends the one its request asks for a few characters
 /// at a time.
 struct CannedWriter;
@@ -127,10 +137,13 @@ impl Model for CannedWriter {
                 println!("writer: {place}");
             }
         }
-        // The guide comes in a code fence, as a model's document sometimes does although it
-        // was asked not to.
+        let amends = asked.iter().any(|text| text.contains("<current_document>"));
+        // The guide first comes in a code fence, as a model's document sometimes does although
+        // it was asked not to.
         let reply = if asks_for_a_timer {
             TIMER.to_owned()
+        } else if amends {
+            fitted_guide()
         } else {
             format!("```html\n{GUIDE}\n```\n")
         };
@@ -179,7 +192,8 @@ fn calls(words: &str, calls: Vec<(&str, Value)>) -> Vec<StreamItem> {
 }
 
 /// What the front model says and does: one answer to each of two lines, each followed by a
-/// word once its document is on screen.
+/// word once its document is on screen. The guide is written a second time because the
+/// arrangement gave it a new shape, and that ends without a word.
 fn front() -> ScriptedModel {
     ScriptedModel::new([
         calls(
@@ -219,7 +233,9 @@ fn front() -> ScriptedModel {
             ],
         ),
         says("Five minutes, counting down."),
+        // The timer is the shorter document, so it is the first of the two to be finished.
         says("The timer is running."),
+        vec![finish(StopReason::EndTurn)],
     ])
 }
 

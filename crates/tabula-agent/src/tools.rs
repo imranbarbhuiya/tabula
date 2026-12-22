@@ -25,6 +25,17 @@ const MAX_STEPS: usize = 32;
 /// written at once.
 pub(crate) const MAX_SURFACES: usize = 8;
 
+/// How much wider, narrower, taller or shorter than the shape its document was laid out for a
+/// surface has to be placed before the document is written again to fit, as a percent of the
+/// longer of the two lengths: a fifth.
+///
+/// The number is a judgement. A document sized in viewport units, as a writer is told to size
+/// it, scales with its surface and has margins to give, so a nudge shows little, while half the
+/// width leaves the text of a grid running over its cards. Writing again takes a writer up to
+/// a minute and shows the document arriving a second time, which a nudge is not worth, and a
+/// move changes neither length at all.
+pub(crate) const MIN_REFIT_PERCENT: u32 = 20;
+
 /// The most of a document that `look` gives the front model, in characters.
 pub(crate) const MAX_LOOK_CHARS: usize = 24_000;
 
@@ -121,7 +132,7 @@ pub fn tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: ARRANGE.to_owned(),
-            description: "Move, resize, raise, retitle or close surfaces. Takes a list of steps that are carried out in order as one change to the screen: if any step is wrong, none of them happens, and the error says which step and why. Surfaces may overlap, and one that was opened or raised later lies on top. Closing a surface that is still being written also stops the writing.".to_owned(),
+            description: format!("Move, resize, raise, retitle or close surfaces. Takes a list of steps that are carried out in order as one change to the screen: if any step is wrong, none of them happens, and the error says which step and why. Surfaces may overlap, and one that was opened or raised later lies on top. Closing a surface that is still being written also stops the writing. A document is laid out for the shape its surface had when it was written, so a surface whose width or height changes by {MIN_REFIT_PERCENT}% or more has its document written again to fit, with the same content. That happens by itself: the result lists those surfaces as rewriting_to_fit, each keeps showing its old document until the new one starts to arrive, and a notice follows when it is done. The person did not ask for that rewrite, so do not announce it, do not call revise_surface to make a surface fit, and say nothing when it finishes."),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -733,6 +744,8 @@ mod tests {
             tool.description
         };
         assert!(described(OPEN_SURFACE).contains("at most 8 surfaces"));
+        assert!(described(ARRANGE).contains("width or height changes by 20% or more"));
+        assert_eq!(MIN_REFIT_PERCENT, 20);
         assert!(described(LOOK).contains("longer than 24000 characters"));
         assert!(FRONT_INSTRUCTIONS.contains("at most 8000 characters"));
         assert!(FRONT_INSTRUCTIONS.contains("at most 8 surfaces"));

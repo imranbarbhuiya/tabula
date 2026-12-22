@@ -25,8 +25,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::support::{
-    Broken, NO_DELAY, PATIENCE, Paced, bad_key, call, eventually, finish, overloaded, settle, text,
-    text_of,
+    Broken, NO_DELAY, PATIENCE, Paced, Pen, bad_key, call, eventually, finish, overloaded, settle,
+    text, text_of,
 };
 
 const BRIEF: &str = "Five steps for making a pot of tea, numbered, with the steeping time.";
@@ -36,6 +36,20 @@ const GUIDE: &str =
     "<!doctype html><title>Tea</title><h1>A pot of tea</h1><ol><li>Boil fresh water.</li></ol>";
 const GREEN_GUIDE: &str = "<!doctype html><title>Tea</title><h1 style=\"color:#6ee7b7\">Tea</h1>";
 const TIMER: &str = "<!doctype html><title>Timer</title><h1>05:00</h1>";
+const FITTED_GUIDE: &str =
+    "<!doctype html><title>Tea</title><h1>A pot<br>of tea</h1><ol><li>Boil fresh water.</li></ol>";
+const FITTED_TIMER: &str = "<!doctype html><title>Timer</title><h1 class=\"tall\">05:00</h1>";
+
+/// The change a writer is asked to make to a document whose surface was given a new shape.
+const REFIT: &str = "The surface has been given a new shape, which is the one described above. \
+    Lay the same content out again so that it fits that shape and reads well in it, and change \
+    nothing but the layout.";
+
+/// What a writer is told of a surface in the left half of a screen that no page has measured.
+const IN_THE_LEFT_HALF: &str = "Where it sits: the surface is a region of the screen, a \
+    television in landscape, most often 16:9. It covers 50% of the screen's width and 100% of its \
+    height, with its left edge 0% of the way across and its top edge 0% of the way down, which \
+    makes its viewport about 0.9 times as wide as it is tall.";
 
 fn id(name: &str) -> SurfaceId {
     SurfaceId::new(name).unwrap()
@@ -512,6 +526,7 @@ async fn surfaces_are_rearranged_looked_at_and_closed() {
             finish(StopReason::ToolUse),
         ],
         says("Side by side now."),
+        says_nothing(),
         vec![
             call(
                 "call_5",
@@ -525,7 +540,11 @@ async fn surfaces_are_rearranged_looked_at_and_closed() {
     let writer = Paced::default();
     let guide = writer.response();
     let timer = writer.response();
-    let mut stage = Stage::start(front.clone(), writer).await;
+    // Both surfaces change shape, so both documents are written again, the one at the back
+    // first.
+    let timer_fitted = writer.response();
+    let guide_fitted = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
     let page = &mut stage.page;
 
     page.type_line("a tea guide and a timer").await;
@@ -559,19 +578,20 @@ async fn surfaces_are_rearranged_looked_at_and_closed() {
         (
             json!({
                 "status": "done",
+                "rewriting_to_fit": ["timer", "guide"],
                 "screen": {
                     "back_to_front": [
                         {
                             "id": "timer",
                             "title": "Timer",
                             "placement": { "kind": "region", "x": 0.5, "y": 0.0, "w": 0.5, "h": 1.0 },
-                            "document": "complete"
+                            "document": "writing"
                         },
                         {
                             "id": "guide",
                             "title": "Tea",
                             "placement": { "kind": "region", "x": 0.0, "y": 0.0, "w": 0.5, "h": 1.0 },
-                            "document": "complete"
+                            "document": "writing"
                         }
                     ]
                 }
@@ -584,11 +604,23 @@ async fn surfaces_are_rearranged_looked_at_and_closed() {
         json!({ "id": "guide", "html": GUIDE, "truncated": false })
     );
 
+    guide_fitted.write(FITTED_GUIDE).await;
+    guide_fitted.finish(StopReason::EndTurn).await;
+    page.until("the guide to fit its half", |page| {
+        page.shows("guide", FITTED_GUIDE)
+    })
+    .await;
+    asked(&front, 7).await;
+    settle().await;
+
+    // The timer is closed while its document is still to be written again.
     page.type_line("close the timer").await;
     page.hears(Speaker::Model, "Closed.").await;
+    timer_fitted.dropped().await;
 
     assert_eq!(page.scene.surfaces().len(), 1);
-    assert!(page.shows("guide", GUIDE));
+    assert!(page.shows("guide", FITTED_GUIDE));
+    assert_eq!(writer.requests().len(), 4);
     assert_eq!(
         page.count_ops(|op| matches!(op, Op::Focus { .. })),
         0,
@@ -806,7 +838,7 @@ async fn a_bad_call_is_refused_with_what_was_wrong_and_changes_nothing() {
                 "call_2",
                 "arrange",
                 json!({ "ops": [
-                    { "op": "place", "id": "guide", "placement": { "kind": "region", "x": 0, "y": 0, "w": 0.5, "h": 1 } },
+                    { "op": "place", "id": "guide", "placement": { "kind": "region", "x": 0, "y": 0, "w": 0.9, "h": 1 } },
                     { "op": "close", "id": "ghost" }
                 ] }),
             ),
@@ -834,7 +866,7 @@ async fn a_bad_call_is_refused_with_what_was_wrong_and_changes_nothing() {
                 "call_7",
                 "arrange",
                 json!({ "ops": [
-                    { "op": "place", "id": "guide", "placement": { "kind": "region", "x": 0, "y": 0, "w": 0.5, "h": 1 } }
+                    { "op": "place", "id": "guide", "placement": { "kind": "region", "x": 0, "y": 0, "w": 0.9, "h": 1 } }
                 ] }),
             ),
             finish(StopReason::ToolUse),
@@ -852,7 +884,8 @@ async fn a_bad_call_is_refused_with_what_was_wrong_and_changes_nothing() {
     settle().await;
     let before = page.scene.clone();
 
-    page.type_line("move it to the left").await;
+    // The guide is made a tenth narrower, which is too little for it to be written again.
+    page.type_line("make it a little narrower").await;
     asked(&front, 5).await;
 
     let refusals: Vec<(String, bool)> = results(&front.requests()[4])
@@ -900,7 +933,7 @@ async fn a_bad_call_is_refused_with_what_was_wrong_and_changes_nothing() {
         changes,
         [Op::Place {
             id: id("guide"),
-            placement: left_half()
+            placement: Placement::Region(Region::new(0.0, 0.0, 0.9, 1.0).unwrap())
         }]
     );
     assert_eq!(
@@ -2095,6 +2128,697 @@ async fn the_writer_is_told_the_shape_of_the_stage_a_page_reported() {
         "{asked_for:#?}"
     );
     drop(pens);
+}
+
+fn region(x: f64, y: f64, w: f64, h: f64) -> Value {
+    json!({ "kind": "region", "x": x, "y": y, "w": w, "h": h })
+}
+
+/// One call that gives each of these surfaces a placement, in order.
+fn places(call_id: &str, placements: &[(&str, Value)]) -> StreamItem {
+    let ops: Vec<Value> = placements
+        .iter()
+        .map(|(surface, placement)| json!({ "op": "place", "id": surface, "placement": placement }))
+        .collect();
+    call(call_id, "arrange", json!({ "ops": ops }))
+}
+
+/// A turn that puts the guide in the left half of the screen.
+fn guide_to_the_left(call_id: &str) -> Vec<StreamItem> {
+    vec![
+        places(call_id, &[("guide", region(0.0, 0.0, 0.5, 1.0))]),
+        finish(StopReason::ToolUse),
+    ]
+}
+
+/// What a writer is asked when it is to fit `document` to the left half of the screen.
+fn refit_for_the_left_half(document: &str) -> String {
+    format!(
+        "Surface title: Tea guide\n{IN_THE_LEFT_HALF}\n\nThe surface shows this document now:\n\n\
+         <current_document>\n{document}\n</current_document>\n\nChange to make:\n{REFIT}"
+    )
+}
+
+/// Asks for the guide, which fills the screen, and has `pen` write it to its end. The front
+/// model has made three requests by then: the line, the result of its call, and the notice.
+async fn guide_written(page: &mut Page, front: &ScriptedModel, pen: Pen) {
+    page.type_line("show me how to make tea").await;
+    page.until("the surface to open", |page| page.is_writing("guide", ""))
+        .await;
+    pen.write(GUIDE).await;
+    pen.finish(StopReason::EndTurn).await;
+    page.until("the guide", |page| page.shows("guide", GUIDE))
+        .await;
+    asked(front, 3).await;
+    settle().await;
+}
+
+/// Every notice the front model was sent, in order.
+fn notices(front: &ScriptedModel) -> Vec<String> {
+    front
+        .requests()
+        .iter()
+        .map(news)
+        .filter(|news| news.contains("<notice>"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_reshaped_surface_has_its_document_written_again_to_fit() {
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says_nothing(),
+        says_nothing(),
+        guide_to_the_left("call_2"),
+        says("On the left now."),
+        says_nothing(),
+    ]);
+    let writer = Paced::default();
+    let first = writer.response();
+    let second = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+    guide_written(page, &front, first).await;
+
+    page.type_line("put it on the left").await;
+    page.hears(Speaker::Model, "On the left now.").await;
+
+    assert_eq!(page.surface("guide").placement, left_half());
+    assert_eq!(
+        results(&front.requests()[4]),
+        [(
+            json!({
+                "status": "done",
+                "rewriting_to_fit": ["guide"],
+                "screen": {
+                    "back_to_front": [{
+                        "id": "guide",
+                        "title": "Tea guide",
+                        "placement": { "kind": "region", "x": 0.0, "y": 0.0, "w": 0.5, "h": 1.0 },
+                        "document": "writing"
+                    }]
+                }
+            }),
+            false
+        )]
+    );
+    // The document it had stays, complete, until the new one starts to arrive.
+    assert!(page.shows("guide", GUIDE));
+    assert_eq!(page.count_ops(|op| matches!(op, Op::SetContent { .. })), 0);
+    let written = writer.requests();
+    assert_eq!(
+        written.len(),
+        2,
+        "one request, for the one reshaped surface"
+    );
+    assert_eq!(written[1].system, WRITER_INSTRUCTIONS);
+    assert_eq!(news(&written[1]), refit_for_the_left_half(GUIDE));
+
+    second.write(FITTED_GUIDE).await;
+    page.until("the new document to start", |page| {
+        page.is_writing("guide", FITTED_GUIDE)
+    })
+    .await;
+    second.finish(StopReason::EndTurn).await;
+    page.until("the new document to be finished", |page| {
+        page.shows("guide", FITTED_GUIDE)
+    })
+    .await;
+    asked(&front, 6).await;
+    assert_eq!(
+        news(&front.requests()[5]),
+        "<notice>The document for surface `guide` has been written again to fit the surface's \
+         new shape and is on screen. Its content is the same and the person did not ask for \
+         this, so it needs no words from you.</notice>"
+    );
+    settle().await;
+    assert_eq!(writer.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_move_or_a_nudge_has_nothing_written_until_nudges_add_up_to_a_reshape() {
+    let nudge = |call_id: &str, x: f64, w: f64| {
+        vec![
+            places(call_id, &[("guide", region(x, 0.0, w, 1.0))]),
+            finish(StopReason::ToolUse),
+        ]
+    };
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says_nothing(),
+        says_nothing(),
+        nudge("call_2", 0.0, 0.9),
+        says("A little narrower."),
+        nudge("call_3", 0.1, 0.9),
+        says("Moved across."),
+        nudge("call_4", 0.1, 0.8),
+        says("Narrower still."),
+        says_nothing(),
+    ]);
+    let writer = Paced::default();
+    let first = writer.response();
+    let second = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+    guide_written(page, &front, first).await;
+
+    // A tenth narrower, and then the same size somewhere else.
+    page.type_line("a little narrower").await;
+    page.hears(Speaker::Model, "A little narrower.").await;
+    page.type_line("and over to the right").await;
+    page.hears(Speaker::Model, "Moved across.").await;
+    settle().await;
+
+    for request in [4, 6] {
+        let (result, is_error) = &results(&front.requests()[request])[0];
+        assert!(!is_error);
+        assert_eq!(result["status"], "done");
+        assert_eq!(result.get("rewriting_to_fit"), None, "{result}");
+        assert_eq!(result["screen"]["back_to_front"][0]["document"], "complete");
+    }
+    assert_eq!(writer.requests().len(), 1, "nothing was written again");
+    assert!(page.shows("guide", GUIDE));
+
+    // Another tenth of the screen is little by itself, but the document was laid out for the
+    // whole screen, and the surface is now a fifth narrower than that.
+    page.type_line("narrower still").await;
+    page.hears(Speaker::Model, "Narrower still.").await;
+
+    assert_eq!(
+        results(&front.requests()[8])[0].0["rewriting_to_fit"],
+        json!(["guide"])
+    );
+    let written = writer.requests();
+    assert_eq!(written.len(), 2);
+    let asked_for = news(&written[1]);
+    assert!(
+        asked_for.contains("It covers 80% of the screen's width and 100% of its height")
+            && asked_for.ends_with(&format!("Change to make:\n{REFIT}")),
+        "{asked_for}"
+    );
+    second.write(FITTED_GUIDE).await;
+    second.finish(StopReason::EndTurn).await;
+    page.until("the guide to fit", |page| page.shows("guide", FITTED_GUIDE))
+        .await;
+    asked(&front, 10).await;
+
+    assert!(matches!(stage.stop().await, Ok(())));
+}
+
+/// A guide that fills the screen and a small timer over it, both asked for in one turn.
+fn open_guide_and_timer() -> Vec<StreamItem> {
+    vec![
+        open_guide("call_1"),
+        open("call_2", "timer", "Timer", region(0.6, 0.1, 0.3, 0.3)),
+        finish(StopReason::ToolUse),
+    ]
+}
+
+/// Has both documents of [`open_guide_and_timer`] written to their ends. The front model has
+/// made four requests by then.
+async fn guide_and_timer_written(page: &mut Page, front: &ScriptedModel, guide: Pen, timer: Pen) {
+    page.type_line("a tea guide and a timer").await;
+    page.hears(Speaker::Model, "Two things coming.").await;
+    guide.write(GUIDE).await;
+    guide.finish(StopReason::EndTurn).await;
+    asked(front, 3).await;
+    timer.write(TIMER).await;
+    timer.finish(StopReason::EndTurn).await;
+    asked(front, 4).await;
+    settle().await;
+}
+
+#[tokio::test]
+async fn every_surface_that_one_call_reshapes_is_written_again() {
+    let front = ScriptedModel::new([
+        open_guide_and_timer(),
+        says("Two things coming."),
+        says_nothing(),
+        says_nothing(),
+        vec![
+            places(
+                "call_3",
+                &[
+                    ("guide", region(0.0, 0.0, 0.5, 1.0)),
+                    ("timer", region(0.5, 0.0, 0.5, 1.0)),
+                ],
+            ),
+            finish(StopReason::ToolUse),
+        ],
+        says("Side by side now."),
+        says_nothing(),
+        says_nothing(),
+    ]);
+    let writer = Paced::default();
+    let guide = writer.response();
+    let timer = writer.response();
+    let guide_fitted = writer.response();
+    let timer_fitted = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+    guide_and_timer_written(page, &front, guide, timer).await;
+
+    page.type_line("put them side by side").await;
+    page.hears(Speaker::Model, "Side by side now.").await;
+
+    let (result, is_error) = &results(&front.requests()[5])[0];
+    assert!(!is_error);
+    assert_eq!(result["status"], "done");
+    assert_eq!(result["rewriting_to_fit"], json!(["guide", "timer"]));
+    let documents: Vec<&Value> = result["screen"]["back_to_front"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|surface| &surface["document"])
+        .collect();
+    assert_eq!(documents, ["writing", "writing"]);
+    assert!(page.shows("guide", GUIDE) && page.shows("timer", TIMER));
+
+    let written = writer.requests();
+    assert_eq!(written.len(), 4);
+    assert_eq!(news(&written[2]), refit_for_the_left_half(GUIDE));
+    let for_the_timer = news(&written[3]);
+    assert!(
+        for_the_timer.starts_with("Surface title: Timer\n")
+            && for_the_timer.contains("with its left edge 50% of the way across")
+            && for_the_timer.ends_with(&format!(
+                "<current_document>\n{TIMER}\n</current_document>\n\nChange to make:\n{REFIT}"
+            )),
+        "{for_the_timer}"
+    );
+
+    // Each is finished by itself, and reported by itself.
+    timer_fitted.write(FITTED_TIMER).await;
+    timer_fitted.finish(StopReason::EndTurn).await;
+    page.until("the timer to fit", |page| page.shows("timer", FITTED_TIMER))
+        .await;
+    asked(&front, 7).await;
+    assert!(page.shows("guide", GUIDE), "the guide still waits");
+    guide_fitted.write(FITTED_GUIDE).await;
+    guide_fitted.finish(StopReason::EndTurn).await;
+    page.until("the guide to fit", |page| page.shows("guide", FITTED_GUIDE))
+        .await;
+    asked(&front, 8).await;
+
+    let told = notices(&front);
+    assert!(
+        told[2].contains("surface `timer` has been written again to fit")
+            && told[3].contains("surface `guide` has been written again to fit"),
+        "{told:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_surface_reshaped_while_its_document_is_written_starts_over_for_the_new_shape() {
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says("One moment."),
+        guide_to_the_left("call_2"),
+        says("On the left now."),
+        says("There it is."),
+    ]);
+    let writer = Paced::default();
+    let first = writer.response();
+    let second = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+
+    page.type_line("show me how to make tea").await;
+    page.hears(Speaker::Model, "One moment.").await;
+    first.write(GUIDE_START).await;
+    page.until("the document to start", |page| {
+        page.is_writing("guide", GUIDE_START)
+    })
+    .await;
+
+    page.type_line("put it on the left").await;
+    page.hears(Speaker::Model, "On the left now.").await;
+    first.dropped().await;
+
+    assert!(
+        page.is_writing("guide", ""),
+        "what was written for the whole screen makes way"
+    );
+    let (result, _) = &results(&front.requests()[3])[0];
+    assert_eq!(result["rewriting_to_fit"], json!(["guide"]));
+    assert_eq!(result["screen"]["back_to_front"][0]["document"], "writing");
+    // Nothing of it was ever whole, so it is written from its brief, for the shape it has now.
+    assert_eq!(writer.requests().len(), 2);
+    assert_eq!(
+        news(&writer.requests()[1]),
+        format!("Surface title: Tea guide\n{IN_THE_LEFT_HALF}\n\nBrief:\n{BRIEF}")
+    );
+
+    second.write(GUIDE).await;
+    second.finish(StopReason::EndTurn).await;
+    page.hears(Speaker::Model, "There it is.").await;
+    assert!(page.shows("guide", GUIDE));
+    settle().await;
+    assert_eq!(
+        notices(&front),
+        ["<notice>The document for surface `guide` is finished and on screen.</notice>"],
+        "it is the document the person is waiting for, and is reported as that"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_surface_that_is_reshaped_keeps_its_note_and_has_nothing_written() {
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says_nothing(),
+        says("That did not work."),
+        guide_to_the_left("call_2"),
+        says("On the left now."),
+    ]);
+    let writer = Paced::default();
+    let pen = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+
+    page.type_line("show me how to make tea").await;
+    pen.write(GUIDE_START).await;
+    page.until("the document to start", |page| {
+        page.is_writing("guide", GUIDE_START)
+    })
+    .await;
+    pen.fail(overloaded()).await;
+    page.hears(Speaker::Model, "That did not work.").await;
+
+    page.type_line("put it on the left").await;
+    page.hears(Speaker::Model, "On the left now.").await;
+    settle().await;
+
+    assert_eq!(page.surface("guide").placement, left_half());
+    assert_eq!(
+        results(&front.requests()[4]),
+        [(
+            json!({
+                "status": "done",
+                "screen": {
+                    "back_to_front": [{
+                        "id": "guide",
+                        "title": "Tea guide",
+                        "placement": { "kind": "region", "x": 0.0, "y": 0.0, "w": 0.5, "h": 1.0 },
+                        "document": "failed"
+                    }]
+                }
+            }),
+            false
+        )]
+    );
+    let (note, open) = page.document("guide").unwrap();
+    assert!(
+        !open && note.contains("This could not be written."),
+        "{note}"
+    );
+    assert_eq!(
+        writer.requests().len(),
+        1,
+        "trying again is for the front model to ask for"
+    );
+    assert_eq!(notices(&front).len(), 1);
+}
+
+#[tokio::test]
+async fn a_surface_reshaped_and_closed_by_one_call_is_closed_and_the_others_are_written_again() {
+    let front = ScriptedModel::new([
+        open_guide_and_timer(),
+        says("Two things coming."),
+        says_nothing(),
+        says_nothing(),
+        vec![
+            call(
+                "call_3",
+                "arrange",
+                json!({ "ops": [
+                    { "op": "place", "id": "timer", "placement": region(0.5, 0.0, 0.5, 1.0) },
+                    { "op": "place", "id": "guide", "placement": region(0.0, 0.0, 0.5, 1.0) },
+                    { "op": "close", "id": "timer" }
+                ] }),
+            ),
+            finish(StopReason::ToolUse),
+        ],
+        says("Just the guide, on the left."),
+        says_nothing(),
+    ]);
+    let writer = Paced::default();
+    let guide = writer.response();
+    let timer = writer.response();
+    let guide_fitted = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+    guide_and_timer_written(page, &front, guide, timer).await;
+
+    page.type_line("the guide on the left, and no timer").await;
+    page.hears(Speaker::Model, "Just the guide, on the left.")
+        .await;
+
+    assert_eq!(page.scene.surfaces().len(), 1);
+    let (result, is_error) = &results(&front.requests()[5])[0];
+    assert!(!is_error);
+    assert_eq!(result["rewriting_to_fit"], json!(["guide"]));
+    assert_eq!(
+        result["screen"]["back_to_front"].as_array().unwrap().len(),
+        1
+    );
+
+    guide_fitted.write(FITTED_GUIDE).await;
+    guide_fitted.finish(StopReason::EndTurn).await;
+    page.until("the guide to fit", |page| page.shows("guide", FITTED_GUIDE))
+        .await;
+    asked(&front, 7).await;
+    settle().await;
+    let written = writer.requests();
+    assert_eq!(written.len(), 3, "nothing was written for the closed timer");
+    assert_eq!(news(&written[2]), refit_for_the_left_half(GUIDE));
+    assert_eq!(notices(&front).len(), 3);
+}
+
+#[tokio::test]
+async fn a_refit_that_fails_leaves_the_document_that_was_there_and_the_front_model_is_told() {
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says_nothing(),
+        says_nothing(),
+        guide_to_the_left("call_2"),
+        says("On the left now."),
+        says("It may look cramped for a moment. Shall I tidy it up?"),
+        vec![
+            places("call_3", &[("guide", region(0.0, 0.0, 0.55, 1.0))]),
+            finish(StopReason::ToolUse),
+        ],
+        says("A touch wider."),
+        says_nothing(),
+    ]);
+    let writer = Paced::default();
+    let first = writer.response();
+    let second = writer.response();
+    let third = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+    guide_written(page, &front, first).await;
+
+    page.type_line("put it on the left").await;
+    page.hears(Speaker::Model, "On the left now.").await;
+    second.write("<!doctype html><h1>A pot").await;
+    page.until("the new document to start", |page| {
+        page.is_writing("guide", "<!doctype html><h1>A pot")
+    })
+    .await;
+    second.fail(ModelError::ConnectionLost(None)).await;
+
+    page.hears(
+        Speaker::Model,
+        "It may look cramped for a moment. Shall I tidy it up?",
+    )
+    .await;
+    assert!(page.shows("guide", GUIDE), "{:?}", page.document("guide"));
+    assert_eq!(page.surface("guide").placement, left_half());
+    assert_eq!(
+        news(&front.requests()[5]),
+        "<notice>Fitting the document for surface `guide` to the surface's new shape failed: \
+         the writing broke off before the end. The surface still shows the document it had \
+         before, laid out for the old shape, so it may not sit well in the new one. Nothing the \
+         person asked for was lost. Tell the person in a few words that it may not fit its new \
+         place well yet, and offer to try again, which you do with revise_surface in mode \
+         \"amend\", asking for the same content laid out to fit.</notice>"
+    );
+
+    // The document on screen is still the one laid out for the whole screen, so the next
+    // change to the surface's size has it fitted, however small that change is.
+    page.type_line("a touch wider").await;
+    page.hears(Speaker::Model, "A touch wider.").await;
+    assert_eq!(
+        results(&front.requests()[7])[0].0["rewriting_to_fit"],
+        json!(["guide"])
+    );
+    let written = writer.requests();
+    assert_eq!(written.len(), 3);
+    let asked_for = news(&written[2]);
+    assert!(
+        asked_for.contains("It covers 55% of the screen's width")
+            && asked_for.ends_with(&format!(
+                "<current_document>\n{GUIDE}\n</current_document>\n\nChange to make:\n{REFIT}"
+            )),
+        "{asked_for}"
+    );
+    third.write(FITTED_GUIDE).await;
+    third.finish(StopReason::EndTurn).await;
+    page.until("the guide to fit", |page| page.shows("guide", FITTED_GUIDE))
+        .await;
+    asked(&front, 9).await;
+}
+
+#[tokio::test]
+async fn a_reshape_joins_an_amendment_that_waits_or_has_begun() {
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says_nothing(),
+        says_nothing(),
+        vec![
+            amend("call_2", "Make the heading green."),
+            finish(StopReason::ToolUse),
+        ],
+        says("Making it green."),
+        guide_to_the_left("call_3"),
+        says("On the left now."),
+        vec![
+            places("call_4", &[("guide", json!({ "kind": "fullscreen" }))]),
+            finish(StopReason::ToolUse),
+        ],
+        says("The whole screen again."),
+        says("Green now."),
+    ]);
+    let writer = Paced::default();
+    let first = writer.response();
+    let second = writer.response();
+    let third = writer.response();
+    let fourth = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+    guide_written(page, &front, first).await;
+
+    // The surface changes shape before the writer of the amendment has written a word.
+    page.type_line("make the heading green").await;
+    page.hears(Speaker::Model, "Making it green.").await;
+    page.type_line("put it on the left").await;
+    page.hears(Speaker::Model, "On the left now.").await;
+    second.dropped().await;
+
+    assert!(page.shows("guide", GUIDE), "the document is still whole");
+    assert_eq!(
+        results(&front.requests()[6])[0].0["rewriting_to_fit"],
+        json!(["guide"])
+    );
+    let green_and_fitted = format!(
+        "The surface shows this document now:\n\n<current_document>\n{GUIDE}\n\
+         </current_document>\n\nChange to make:\nMake the heading green.\n\n\
+         A change asked for afterwards: {REFIT}"
+    );
+    assert_eq!(
+        news(&writer.requests()[2]),
+        format!("Surface title: Tea guide\n{IN_THE_LEFT_HALF}\n\n{green_and_fitted}")
+    );
+
+    // It changes shape again once that writer's document has begun to arrive.
+    third.write(GREEN_GUIDE).await;
+    page.until("the green guide to start", |page| {
+        page.is_writing("guide", GREEN_GUIDE)
+    })
+    .await;
+    page.type_line("no, the whole screen").await;
+    page.hears(Speaker::Model, "The whole screen again.").await;
+    third.dropped().await;
+
+    assert!(
+        page.shows("guide", GUIDE),
+        "the whole document is back on screen until the new one starts to arrive: {:?}",
+        page.document("guide")
+    );
+    assert_eq!(
+        news(&writer.requests()[3]),
+        format!(
+            "Surface title: Tea guide\nWhere it sits: the surface fills the whole screen, a \
+             television in landscape, most often 16:9.\n\n{green_and_fitted}"
+        ),
+        "the change that was asked for is kept, and the refit is asked for once"
+    );
+
+    fourth.write(GREEN_GUIDE).await;
+    fourth.finish(StopReason::EndTurn).await;
+    page.hears(Speaker::Model, "Green now.").await;
+    assert!(page.shows("guide", GREEN_GUIDE));
+    assert_eq!(writer.requests().len(), 4);
+    assert_eq!(
+        notices(&front)[1],
+        "<notice>The document for surface `guide` is finished and on screen.</notice>",
+        "the document holds a change the person asked for, and is reported as that"
+    );
+}
+
+#[tokio::test]
+async fn a_refit_is_never_refused_for_the_changes_that_wait() {
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says_nothing(),
+        says_nothing(),
+        vec![
+            amend("call_2", &longest_change(1)),
+            amend("call_3", &longest_change(2)),
+            places("call_4", &[("guide", region(0.0, 0.0, 0.5, 1.0))]),
+            amend("call_5", &longest_change(3)),
+            finish(StopReason::ToolUse),
+        ],
+        says("Two of those are on their way."),
+        says("Done."),
+    ]);
+    let writer = Paced::default();
+    let first = writer.response();
+    let second = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+    guide_written(page, &front, first).await;
+
+    // As many changes wait as may, and then the surface changes shape.
+    page.type_line("two long changes, on the left, and a third")
+        .await;
+    page.hears(Speaker::Model, "Two of those are on their way.")
+        .await;
+
+    let answered = results(&front.requests()[4]);
+    assert_eq!(answered[0].0["status"], "writing");
+    assert_eq!(answered[1].0["status"], "writing");
+    assert!(!answered[2].1, "the arrangement happens");
+    assert_eq!(answered[2].0["status"], "done");
+    assert_eq!(answered[2].0["rewriting_to_fit"], json!(["guide"]));
+    assert_eq!(answered[2].0.get("not_rewritten"), None);
+    assert_eq!(page.surface("guide").placement, left_half());
+    // The refit took no room from what the front model may ask for: a third change is one
+    // too many with or without it.
+    assert!(answered[3].1);
+    let refusal = answered[3].0["error"].as_str().unwrap();
+    assert!(
+        refusal.contains("come to 24000 characters, and the most is 16000"),
+        "{refusal}"
+    );
+
+    assert_eq!(writer.requests().len(), 2);
+    let asked_for = news(&writer.requests()[1]);
+    assert!(
+        asked_for.starts_with(&format!("Surface title: Tea guide\n{IN_THE_LEFT_HALF}\n"))
+            && asked_for.ends_with(&format!(
+                "<current_document>\n{GUIDE}\n</current_document>\n\nChange to make:\n{}\n\n\
+                 A change asked for afterwards: {}\n\nA change asked for afterwards: {REFIT}",
+                longest_change(1),
+                longest_change(2)
+            )),
+        "{}",
+        &asked_for[..asked_for.len().min(600)]
+    );
+    second.write(GREEN_GUIDE).await;
+    second.finish(StopReason::EndTurn).await;
+    page.hears(Speaker::Model, "Done.").await;
+    assert!(page.shows("guide", GREEN_GUIDE));
 }
 
 #[tokio::test]

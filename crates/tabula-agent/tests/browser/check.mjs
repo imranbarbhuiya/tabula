@@ -22,6 +22,9 @@ import {
   until,
 } from "../../../tabula-shell/tests/browser/harness.mjs";
 import {
+  frameAfter,
+  framesOver,
+  near,
   newContext,
   onlyFrame,
   openShell,
@@ -243,7 +246,16 @@ async function check(context, report, url, example, shot) {
     },
   );
 
-  // --- a second line: rearranged, and a second document ---------------------------------------
+  // --- a second line: rearranged, a second document, and the first one fitted -------------------
+  const firstGuide = await onlyFrame(page, "guide");
+  const stepsHeight = (frame) => frame.evaluate(() => document.querySelector("ol").getBoundingClientRect().height);
+  const heightBefore = await stepsHeight(firstGuide.frame);
+  /** The guide as it was written again for its new shape, once that is finished. */
+  const fittedGuide = async () => {
+    const fitted = await frameAfter(page, "guide", firstGuide.serial);
+    await fitted.frame.waitForFunction((want) => document.body?.dataset.finished === want, FINISHED);
+    return fitted;
+  };
   await typeLine(page, "and a timer for the steeping");
   await report.attempt(
     "a second line moves the guide aside and writes a timer next to it, which runs by itself",
@@ -251,6 +263,7 @@ async function check(context, report, url, example, shot) {
     async () => {
       await said(page, "model", "The timer is running.");
       const timer = await finishedFrame(page, "timer", "load");
+      await fittedGuide();
       await timer.waitForFunction(() => Number(document.body.dataset.ticks) >= 2);
       // Read together, so that the clock is held against the ticks it has counted and not
       // against how long this check took to get here.
@@ -277,17 +290,20 @@ async function check(context, report, url, example, shot) {
 
   await report.attempt(
     "each writer was told the shape its surface has on this page, not that of a 16:9 screen",
-    `the guide about ${shape(1, 1)} times as wide as it is tall, the timer about ${shape(0.4, 1)} times`,
+    `the guide about ${shape(1, 1)} times as wide as it is tall and then about ${shape(0.6, 1)} times, the timer about ${shape(0.4, 1)} times`,
     async () => {
-      const told = await until("both writers to be asked", () =>
-        example.placesTold().length >= 2 ? example.placesTold() : undefined,
+      const told = await until("all three writers to be asked", () =>
+        example.placesTold().length >= 3 ? example.placesTold() : undefined,
       );
       const says = (place, wanted) => place.includes(`about ${wanted} times as wide as it is tall`);
+      // The guide's second writer and the timer's are asked in the same turn.
+      const afterwards = told.slice(1);
       return {
         ok:
-          told.length === 2 &&
+          told.length === 3 &&
           says(told[0], shape(1, 1)) &&
-          says(told[1], shape(0.4, 1)) &&
+          afterwards.some((place) => place.includes("60% of the screen's width") && says(place, shape(0.6, 1))) &&
+          afterwards.some((place) => place.includes("40% of the screen's width") && says(place, shape(0.4, 1))) &&
           told.every((place) => !place.includes("16:9")) &&
           shape(1, 1) !== (16 / 9).toFixed(1),
         seen: told.join(" | "),
@@ -296,16 +312,56 @@ async function check(context, report, url, example, shot) {
   );
 
   await report.attempt(
-    "moving the guide did not write it again",
-    "the guide still the same frame, with one open and one finish in all",
+    "the guide, given a new shape by the move, is written again in place to fit it",
+    "one move, then one replacement that arrives with its first html and is finished, in a fresh frame, with one frame visible at every moment and the same five steps, spread further down",
     async () => {
+      const fitted = await fittedGuide();
       const ops = await opsFor(page, "guide");
       const count = (name) => ops.filter((op) => op.op === name).length;
-      const frame = await finishedFrame(page, "guide", FINISHED);
-      const steps = await frame.evaluate(() => document.querySelectorAll("li").length);
+      const moved = ops.findIndex((op) => op.op === "place");
+      const replaced = ops.findIndex((op) => op.op === "set_content");
+      // Until the replacement the surface was told nothing after the move, so it kept
+      // showing the document it had, and the replacement came with something to show.
+      const keptUntilReplaced = moved !== -1 && replaced === moved + 1;
+      const arrivedWritten =
+        ops[replaced]?.content.streaming === true && ops[replaced]?.content.html.length > 0;
+      const held = (await framesOver(page, "guide")).filter((entry) => entry.frames.length > 0);
+      const alwaysOne = held.every((entry) => entry.frames.filter((frame) => !frame.unseen).length === 1);
+      const overlapped = held.some((entry) => entry.frames.length === 2);
+      const document = await fitted.frame.evaluate(() => ({
+        state: document.readyState,
+        fitted: document.body.dataset.fitted ?? null,
+        steps: document.querySelectorAll("li").length,
+        width: innerWidth,
+      }));
+      const heightAfter = await stepsHeight(fitted.frame);
+      const state = await snapshot(page);
+      const guide = state.surfaces.find((surface) => surface.id === "guide");
       return {
-        ok: count("open") === 1 && count("finish_html") === 1 && count("set_content") === 0 && count("place") === 1 && steps === 5,
-        seen: `${count("open")} open, ${count("finish_html")} finish, ${count("set_content")} replacements, ${count("place")} move, ${steps} steps still shown`,
+        ok:
+          count("open") === 1 &&
+          count("place") === 1 &&
+          count("set_content") === 1 &&
+          count("finish_html") === 2 &&
+          ops.at(-1).op === "finish_html" &&
+          keptUntilReplaced &&
+          arrivedWritten &&
+          fitted.serial !== firstGuide.serial &&
+          guide.frames === 1 &&
+          alwaysOne &&
+          overlapped &&
+          document.state === "complete" &&
+          document.fitted === "true" &&
+          document.steps === 5 &&
+          heightAfter > heightBefore &&
+          near(document.width, 0.6 * state.stage[0]),
+        seen: [
+          `${count("open")} open, ${count("place")} move, ${count("set_content")} replacement, ${count("finish_html")} finishes, the last op being ${ops.at(-1)?.op}`,
+          `the replacement followed the move directly: ${keptUntilReplaced}, with html and still open: ${arrivedWritten}`,
+          `a fresh frame: ${fitted.serial !== firstGuide.serial}, the only one left: ${guide.frames === 1}`,
+          `across ${held.length} states of the surface exactly one frame was visible: ${alwaysOne}, old and new overlapped: ${overlapped}`,
+          `${document.state}, marked as fitted: ${document.fitted}, ${document.steps} steps, ${Math.round(heightBefore)} px tall before and ${Math.round(heightAfter)} px now, viewport ${document.width} wide`,
+        ].join("; "),
       };
     },
   );
@@ -345,18 +401,19 @@ async function check(context, report, url, example, shot) {
 
   await report.attempt(
     "a page opened after the session failed is told as well, and is offered no input",
-    "the message standing, no input, and both surfaces",
+    "the message standing, no input, and both surfaces, the guide as it was fitted",
     async () => {
       const late = await openShell(context, url);
       await late.waitForFunction(() => !document.getElementById("standing").hidden);
-      await finishedFrame(late, "guide", FINISHED);
+      const guide = await finishedFrame(late, "guide", FINISHED);
+      const fitted = await guide.evaluate(() => document.body.dataset.fitted ?? null);
       const state = await snapshot(late);
       const placement = stagePlacement(state);
       await shot(late, "agent-05-opened-afterwards");
       await late.close();
       return {
-        ok: state.standing === LOST && !state.hasInput && placement.ok && state.surfaces.length === 2,
-        seen: `standing: ${JSON.stringify(state.standing)}; input present: ${state.hasInput}; ${placement.seen}; ${state.surfaces.length} surfaces`,
+        ok: state.standing === LOST && !state.hasInput && placement.ok && state.surfaces.length === 2 && fitted === "true",
+        seen: `standing: ${JSON.stringify(state.standing)}; input present: ${state.hasInput}; ${placement.seen}; ${state.surfaces.length} surfaces; the guide marked as fitted: ${fitted}`,
       };
     },
   );

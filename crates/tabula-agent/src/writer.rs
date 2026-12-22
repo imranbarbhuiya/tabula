@@ -236,7 +236,6 @@ fn describe(placement: &Placement, stage: Option<StageSize>) -> String {
         ),
         Placement::Fullscreen => format!("the surface fills the whole screen{television}."),
         Placement::Region(region) => {
-            let percent = |fraction: f64| (fraction * 100.0).round();
             let shape = region.w() * aspect / region.h();
             format!(
                 "the surface is a region of the screen{television}. It covers {}% of the \
@@ -250,6 +249,11 @@ fn describe(placement: &Placement, stage: Option<StageSize>) -> String {
             )
         }
     }
+}
+
+/// A share of the screen in whole percents, which is as finely as a writer is told one.
+pub(crate) fn percent(share: f64) -> f64 {
+    (share * 100.0).round()
 }
 
 /// The next piece of a document.

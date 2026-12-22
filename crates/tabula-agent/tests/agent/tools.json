@@ -101,7 +101,7 @@
   },
   {
     "name": "arrange",
-    "description": "Move, resize, raise, retitle or close surfaces. Takes a list of steps that are carried out in order as one change to the screen: if any step is wrong, none of them happens, and the error says which step and why. Surfaces may overlap, and one that was opened or raised later lies on top. Closing a surface that is still being written also stops the writing.",
+    "description": "Move, resize, raise, retitle or close surfaces. Takes a list of steps that are carried out in order as one change to the screen: if any step is wrong, none of them happens, and the error says which step and why. Surfaces may overlap, and one that was opened or raised later lies on top. Closing a surface that is still being written also stops the writing. A document is laid out for the shape its surface had when it was written, so a surface whose width or height changes by 20% or more has its document written again to fit, with the same content. That happens by itself: the result lists those surfaces as rewriting_to_fit, each keeps showing its old document until the new one starts to arrive, and a notice follows when it is done. The person did not ask for that rewrite, so do not announce it, do not call revise_surface to make a surface fit, and say nothing when it finishes.",
     "parameters": {
       "additionalProperties": false,
       "properties": {

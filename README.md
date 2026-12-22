@@ -8,7 +8,7 @@ blank and the agent writes on it.
 Tabula runs on a Linux kernel and owns everything above it: the compositor,
 the session, the task and permission model, storage and the system image.
 
-Status: early. In text mode the agent runtime ties the contracts and the shell page together: a typed request is answered in captions and written onto the screen. It is tested with scripted models and has not been run against a real one yet. Voice, the camera and the compositor connection are next, and nothing boots yet.
+Status: early. In text mode the agent runtime ties the contracts and the shell page together: a typed request is answered in captions and written onto the screen. It is tested with scripted models in CI and has been run by hand against real ones. Voice, the camera and the compositor connection are next, and nothing boots yet.
 
 ## Layout
 
