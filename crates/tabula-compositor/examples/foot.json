@@ -1,0 +1,10 @@
+{
+  "surfaces": [
+    {
+      "id": "terminal",
+      "content": { "kind": "client", "app_id": "foot" },
+      "placement": { "kind": "fullscreen" }
+    }
+  ],
+  "focus": "terminal"
+}

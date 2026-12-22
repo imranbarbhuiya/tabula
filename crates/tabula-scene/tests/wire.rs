@@ -247,11 +247,11 @@ fn region_constructor_validates() {
     assert!(Region::new(0.0, 0.0, 1.0, 1.0).is_ok());
 
     assert_eq!(
-        Region::new(f32::NAN, 0.0, 1.0, 1.0),
+        Region::new(f64::NAN, 0.0, 1.0, 1.0),
         Err(RegionError::NotFinite)
     );
     assert_eq!(
-        Region::new(0.0, 0.0, f32::INFINITY, 1.0),
+        Region::new(0.0, 0.0, f64::INFINITY, 1.0),
         Err(RegionError::NotFinite)
     );
     assert_eq!(Region::new(0.0, 0.0, 0.0, 1.0), Err(RegionError::Empty));
@@ -316,12 +316,6 @@ fn region_is_validated_on_deserialisation() {
         error_of::<Region>(json!({"x": 0.0, "y": -0.5, "w": 1.0, "h": 1.0})),
         RegionError::OutOfBounds.to_string()
     );
-    // Too large for an `f32`, so it arrives as infinity.
-    assert_eq!(
-        error_of::<Region>(json!({"x": 1e40, "y": 0.0, "w": 1.0, "h": 1.0})),
-        RegionError::NotFinite.to_string()
-    );
-
     assert!(error_of::<Region>(json!({"x": 0.0, "y": 0.0, "w": 1.0})).contains("missing field"));
     assert!(
         error_of::<Region>(json!({"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0, "z": 1.0}))
@@ -429,5 +423,14 @@ fn a_scene_with_duplicate_ids_or_a_dangling_focus_is_rejected_on_deserialisation
             "theme": "dark"
         }))
         .contains("unknown field")
+    );
+}
+
+#[test]
+fn a_region_keeps_its_decimal_values_through_a_json_value() {
+    let region = Region::new(0.6, 0.0, 0.4, 1.0).unwrap();
+    assert_eq!(
+        serde_json::to_value(region).unwrap(),
+        json!({"x": 0.6, "y": 0.0, "w": 0.4, "h": 1.0})
     );
 }

@@ -1,0 +1,126 @@
+use std::borrow::Cow;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use axum::extract::ws::Utf8Bytes;
+use tabula_scene::{Op, Revision, Scene};
+use tokio::sync::broadcast;
+
+use crate::protocol::{Caption, ServerMessage};
+
+/// How many frames a connection may fall behind before it is started again from a full scene.
+const LIVE_CAPACITY: usize = 1024;
+
+/// The backlog is folded into a fresh snapshot once it outweighs the snapshot, but never while
+/// it is smaller than this, so a small scene is not serialised again for every op.
+const MIN_BACKLOG_BYTES: usize = 64 * 1024;
+
+/// What pages are sent, already encoded: a snapshot of the scene, the ops applied since it was
+/// taken, and the live stream.
+///
+/// The scene is serialised only when a snapshot is taken, never per patch, so streaming a
+/// document in small chunks costs each chunk its own size.
+pub(crate) struct Feed {
+    state: Mutex<State>,
+    live: broadcast::Sender<Utf8Bytes>,
+}
+
+struct State {
+    revision: Revision,
+    snapshot: Utf8Bytes,
+    backlog: Vec<Utf8Bytes>,
+    backlog_bytes: usize,
+}
+
+/// Everything a page needs to reach the current scene, then stay on it.
+pub(crate) struct Subscription {
+    pub(crate) catch_up: Vec<Utf8Bytes>,
+    pub(crate) live: broadcast::Receiver<Utf8Bytes>,
+}
+
+impl Feed {
+    pub(crate) fn new() -> Self {
+        let scene = Scene::default();
+        Self {
+            state: Mutex::new(State {
+                revision: scene.revision(),
+                snapshot: encode_scene(&scene),
+                backlog: Vec::new(),
+                backlog_bytes: 0,
+            }),
+            live: broadcast::Sender::new(LIVE_CAPACITY),
+        }
+    }
+
+    pub(crate) fn applied(&self, ops: &[Op], scene: &Scene) {
+        let mut state = self.lock();
+        let revision = scene.revision();
+        if state.revision.0.checked_add(1) != Some(revision.0) {
+            self.replace(&mut state, scene);
+            return;
+        }
+
+        let frame = encode(&ServerMessage::Ops {
+            revision,
+            ops: Cow::Borrowed(ops),
+        });
+        state.revision = revision;
+        state.backlog_bytes += frame.len();
+        state.backlog.push(frame.clone());
+        if state.backlog_bytes > state.snapshot.len().max(MIN_BACKLOG_BYTES) {
+            state.snapshot = encode_scene(scene);
+            state.backlog.clear();
+            state.backlog_bytes = 0;
+        }
+        self.broadcast(frame);
+    }
+
+    pub(crate) fn set_scene(&self, scene: &Scene) {
+        self.replace(&mut self.lock(), scene);
+    }
+
+    pub(crate) fn caption(&self, caption: Caption) {
+        self.broadcast(encode(&ServerMessage::Caption(caption)));
+    }
+
+    // Subscribing and publishing both hold the lock, so a subscriber's catch-up ends exactly
+    // where its live stream begins.
+    pub(crate) fn subscribe(&self) -> Subscription {
+        let state = self.lock();
+        let mut catch_up = Vec::with_capacity(1 + state.backlog.len());
+        catch_up.push(state.snapshot.clone());
+        catch_up.extend(state.backlog.iter().cloned());
+        Subscription {
+            catch_up,
+            live: self.live.subscribe(),
+        }
+    }
+
+    fn replace(&self, state: &mut State, scene: &Scene) {
+        state.revision = scene.revision();
+        state.snapshot = encode_scene(scene);
+        state.backlog.clear();
+        state.backlog_bytes = 0;
+        self.broadcast(state.snapshot.clone());
+    }
+
+    fn broadcast(&self, frame: Utf8Bytes) {
+        // An error only says that no page is connected.
+        let _ = self.live.send(frame);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+pub(crate) fn encode(message: &ServerMessage<'_>) -> Utf8Bytes {
+    serde_json::to_string(message)
+        .expect("a server message has only string keys and serialises without failing")
+        .into()
+}
+
+fn encode_scene(scene: &Scene) -> Utf8Bytes {
+    encode(&ServerMessage::Scene {
+        scene: Cow::Borrowed(scene),
+    })
+}

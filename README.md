@@ -8,15 +8,17 @@ blank and the agent writes on it.
 Tabula runs on a Linux kernel and owns everything above it: the compositor,
 the session, the task and permission model, storage and the system image.
 
-Status: early. The contracts and a first compositor exist; nothing boots yet.
+Status: early. The contracts, the shell page and a scene-driven compositor exist; the agent runtime that ties them together is next, and nothing boots yet.
 
 ## Layout
 
 | Crate | What it is |
 | --- | --- |
-| `tabula-scene` | The scene document that describes the screen, and the patches the agent sends to change it |
+| `tabula-scene` | The scene document that describes the screen, the patches the agent sends to change it, and the layout view a compositor needs |
 | `tabula-live` | The contract for a full-duplex voice and video model session, with a scripted provider for tests and text mode |
-| `tabula-compositor` | The Wayland compositor, built on Smithay. Linux only |
+| `tabula-model` | The contract for a streaming text model with tool calls, with a scripted model and a Claude adapter |
+| `tabula-shell` | The full-screen page that renders the scene's web surfaces, and the server that feeds it |
+| `tabula-compositor` | The Wayland compositor, built on Smithay, which places program windows by the scene's layout. Linux only |
 
 ## Roadmap
 
@@ -45,11 +47,19 @@ System
 cargo test --workspace
 ```
 
-The compositor builds and runs on Linux and needs `libxkbcommon-dev`. It runs
-nested inside an existing Wayland or X11 session:
+The shell page can be seen on any machine. The demo prints a URL to open in a
+browser and plays a scripted scene:
 
 ```sh
-cargo run -p tabula-compositor -- -- foot
+cargo run -p tabula-shell --example demo
+```
+
+The compositor builds and runs on Linux and needs `libxkbcommon-dev`. It runs
+nested inside an existing Wayland or X11 session and shows only the windows a
+layout names:
+
+```sh
+cargo run -p tabula-compositor -- --layout crates/tabula-compositor/examples/foot.json -- foot
 ```
 
 On other platforms the workspace still builds; the compositor binary exits

@@ -49,19 +49,19 @@ pub struct EmptySurfaceId;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "RegionRepr")]
 pub struct Region {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
 }
 
 impl Region {
     /// How far a region may overshoot the unit square, so that rounding in `x + w` or `y + h`
     /// does not reject a region that was meant to touch an edge.
-    pub const EPSILON: f32 = 1e-6;
+    pub const EPSILON: f64 = 1e-6;
 
-    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Result<Self, RegionError> {
-        if ![x, y, w, h].into_iter().all(f32::is_finite) {
+    pub fn new(x: f64, y: f64, w: f64, h: f64) -> Result<Self, RegionError> {
+        if ![x, y, w, h].into_iter().all(f64::is_finite) {
             return Err(RegionError::NotFinite);
         }
         if w <= 0.0 || h <= 0.0 {
@@ -75,19 +75,19 @@ impl Region {
         Ok(Self { x, y, w, h })
     }
 
-    pub fn x(&self) -> f32 {
+    pub fn x(&self) -> f64 {
         self.x
     }
 
-    pub fn y(&self) -> f32 {
+    pub fn y(&self) -> f64 {
         self.y
     }
 
-    pub fn w(&self) -> f32 {
+    pub fn w(&self) -> f64 {
         self.w
     }
 
-    pub fn h(&self) -> f32 {
+    pub fn h(&self) -> f64 {
         self.h
     }
 }
@@ -95,10 +95,10 @@ impl Region {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RegionRepr {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
 }
 
 impl TryFrom<RegionRepr> for Region {

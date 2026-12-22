@@ -1,7 +1,7 @@
 use smithay::{
     backend::input::{
-        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-        KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+        AbsolutePositionEvent, Axis, AxisSource, Event, InputBackend, InputEvent, KeyboardKeyEvent,
+        PointerAxisEvent, PointerButtonEvent,
     },
     input::{
         keyboard::FilterResult,
@@ -54,23 +54,11 @@ impl State {
             }
             InputEvent::PointerButton { event } => {
                 let pointer = self.pointer.clone();
-                let state = event.state();
-
-                if state == ButtonState::Pressed && !pointer.is_grabbed() {
-                    let clicked = self
-                        .space
-                        .element_under(pointer.current_location())
-                        .map(|(window, _)| window.clone());
-                    if let Some(window) = clicked {
-                        self.focus(Some(&window));
-                    }
-                }
-
                 pointer.button(
                     self,
                     &ButtonEvent {
                         button: event.button_code(),
-                        state,
+                        state: event.state(),
                         serial: SERIAL_COUNTER.next_serial(),
                         time: event.time_msec(),
                     },

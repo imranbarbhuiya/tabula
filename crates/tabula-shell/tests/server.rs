@@ -1,0 +1,534 @@
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use tabula_scene::{Content, Op, Patch, Placement, Region, Revision, Scene, Surface, SurfaceId};
+use tabula_shell::{Caption, ServerMessage, Shell, ShellConfig, ShellHandle, Speaker};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+const PATIENCE: Duration = Duration::from_secs(5);
+
+fn id(name: &str) -> SurfaceId {
+    SurfaceId::new(name).unwrap()
+}
+
+fn web_surface(name: &str, html: &str) -> Surface {
+    Surface {
+        id: id(name),
+        title: name.to_owned(),
+        content: Content::Web {
+            html: html.to_owned(),
+        },
+        placement: Placement::Fullscreen,
+    }
+}
+
+async fn shell(text_mode: bool) -> Shell {
+    let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
+    Shell::bind(any_port, ShellConfig { text_mode })
+        .await
+        .unwrap()
+}
+
+/// Stands in for the runtime: owns the scene and reports every patch to the shell.
+struct Runtime {
+    scene: Scene,
+    shell: ShellHandle,
+}
+
+impl Runtime {
+    fn new(shell: &Shell) -> Self {
+        Self {
+            scene: Scene::default(),
+            shell: shell.handle.clone(),
+        }
+    }
+
+    fn apply(&mut self, ops: Vec<Op>) {
+        let ops = self.apply_unreported(ops);
+        self.shell.applied(&ops, &self.scene);
+    }
+
+    fn apply_unreported(&mut self, ops: Vec<Op>) -> Vec<Op> {
+        let patch = Patch {
+            base: self.scene.revision(),
+            ops,
+        };
+        self.scene.apply(&patch).unwrap();
+        patch.ops
+    }
+}
+
+/// Stands in for the page: follows the protocol and keeps the scene it is told about.
+struct Page {
+    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    text_mode: bool,
+    scene: Scene,
+    scenes_received: usize,
+    captions: Vec<Caption>,
+}
+
+impl Page {
+    /// Connects and reads as far as the first scene.
+    async fn connect(addr: SocketAddr) -> Self {
+        let (mut socket, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        let ServerMessage::Hello { text_mode } = read(&mut socket).await else {
+            panic!("the first message must be hello");
+        };
+        let ServerMessage::Scene { scene } = read(&mut socket).await else {
+            panic!("the second message must be the scene");
+        };
+        Self {
+            socket,
+            text_mode,
+            scene: scene.into_owned(),
+            scenes_received: 1,
+            captions: Vec::new(),
+        }
+    }
+
+    /// Takes in one message. Ops that do not follow the page's scene fail the test, as they
+    /// would make a real page render a wrong scene.
+    async fn step(&mut self) {
+        match read(&mut self.socket).await {
+            ServerMessage::Hello { .. } => panic!("hello is sent once"),
+            ServerMessage::Scene { scene } => {
+                self.scene = scene.into_owned();
+                self.scenes_received += 1;
+            }
+            ServerMessage::Ops { revision, ops } => {
+                let patch = Patch {
+                    base: self.scene.revision(),
+                    ops: ops.into_owned(),
+                };
+                assert_eq!(self.scene.apply(&patch), Ok(revision));
+            }
+            ServerMessage::Caption(caption) => self.captions.push(caption),
+        }
+    }
+
+    async fn reach(&mut self, revision: Revision) {
+        while self.scene.revision() != revision {
+            self.step().await;
+        }
+    }
+
+    async fn send(&mut self, json: &str) {
+        self.socket.send(Message::text(json)).await.unwrap();
+    }
+
+    /// The close frame the server ends the connection with.
+    async fn closed(&mut self) -> (CloseCode, String) {
+        loop {
+            let message = timeout(PATIENCE, self.socket.next())
+                .await
+                .expect("the server should close the connection")
+                .expect("the server should send a close frame")
+                .unwrap();
+            if let Message::Close(frame) = message {
+                let frame = frame.expect("the close frame should say why");
+                return (frame.code, frame.reason.to_string());
+            }
+        }
+    }
+}
+
+async fn read(socket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> ServerMessage<'static> {
+    let message = timeout(PATIENCE, socket.next())
+        .await
+        .expect("the server should send a message")
+        .expect("the connection should stay open")
+        .unwrap();
+    serde_json::from_str(message.to_text().unwrap()).unwrap()
+}
+
+/// The status line, headers and body of a plain HTTP response.
+async fn get(addr: SocketAddr, path: &str) -> (String, String, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    timeout(PATIENCE, stream.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let (status, headers) = head.split_once("\r\n").unwrap();
+    (
+        status.to_owned(),
+        headers.to_ascii_lowercase(),
+        body.to_owned(),
+    )
+}
+
+async fn handshake_status(addr: SocketAddr, origin: &str) -> Result<(), u16> {
+    let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("origin", origin.parse().unwrap());
+    match connect_async(request).await {
+        Ok(_) => Ok(()),
+        Err(SocketError::Http(response)) => Err(response.status().as_u16()),
+        Err(other) => panic!("unexpected handshake failure: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn a_page_that_connects_is_brought_to_the_current_scene() {
+    let shell = shell(true).await;
+    let mut runtime = Runtime::new(&shell);
+    runtime.apply(vec![Op::Open {
+        surface: web_surface("timer", "<h1>05:00</h1>"),
+    }]);
+    runtime.apply(vec![Op::Focus {
+        id: Some(id("timer")),
+    }]);
+
+    let mut page = Page::connect(shell.local_addr()).await;
+    assert!(page.text_mode);
+    page.reach(runtime.scene.revision()).await;
+    assert_eq!(page.scene, runtime.scene);
+}
+
+#[tokio::test]
+async fn a_scene_set_whole_is_the_first_scene_a_page_sees() {
+    let shell = shell(false).await;
+    let mut runtime = Runtime::new(&shell);
+    runtime.apply_unreported(vec![Op::Open {
+        surface: web_surface("notes", "<p>restored</p>"),
+    }]);
+    shell.handle.set_scene(&runtime.scene);
+
+    let page = Page::connect(shell.local_addr()).await;
+    assert_eq!(page.scene, runtime.scene);
+}
+
+#[tokio::test]
+async fn ops_reach_every_connected_page_without_the_scene_being_resent() {
+    let shell = shell(false).await;
+    let mut runtime = Runtime::new(&shell);
+    let mut first = Page::connect(shell.local_addr()).await;
+    let mut second = Page::connect(shell.local_addr()).await;
+
+    runtime.apply(vec![Op::Open {
+        surface: web_surface("notes", ""),
+    }]);
+    for chunk in ["<h1>Tea", "</h1><p>Boil", " the water.</p>"] {
+        runtime.apply(vec![Op::AppendHtml {
+            id: id("notes"),
+            chunk: chunk.to_owned(),
+        }]);
+    }
+    runtime.apply(vec![
+        Op::Place {
+            id: id("notes"),
+            placement: Placement::Region(Region::new(0.5, 0.0, 0.5, 1.0).unwrap()),
+        },
+        Op::SetTitle {
+            id: id("notes"),
+            title: "Tea".to_owned(),
+        },
+    ]);
+
+    for page in [&mut first, &mut second] {
+        page.reach(runtime.scene.revision()).await;
+        assert_eq!(page.scene, runtime.scene);
+        assert_eq!(page.scenes_received, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_page_that_reconnects_gets_the_latest_scene() {
+    let shell = shell(false).await;
+    let mut runtime = Runtime::new(&shell);
+
+    let mut page = Page::connect(shell.local_addr()).await;
+    runtime.apply(vec![Op::Open {
+        surface: web_surface("notes", "<p>one</p>"),
+    }]);
+    page.reach(runtime.scene.revision()).await;
+    drop(page);
+
+    runtime.apply(vec![Op::AppendHtml {
+        id: id("notes"),
+        chunk: "<p>two</p>".to_owned(),
+    }]);
+    runtime.apply(vec![Op::Open {
+        surface: web_surface("timer", "<h1>05:00</h1>"),
+    }]);
+
+    let mut page = Page::connect(shell.local_addr()).await;
+    page.reach(runtime.scene.revision()).await;
+    assert_eq!(page.scene, runtime.scene);
+}
+
+#[tokio::test]
+async fn a_long_stream_is_folded_into_the_scene_a_new_page_starts_from() {
+    let shell = shell(false).await;
+    let mut runtime = Runtime::new(&shell);
+    runtime.apply(vec![Op::Open {
+        surface: web_surface("notes", ""),
+    }]);
+    let chunk = "<p>".to_owned() + &"steep ".repeat(160) + "</p>";
+    for _ in 0..300 {
+        runtime.apply(vec![Op::AppendHtml {
+            id: id("notes"),
+            chunk: chunk.clone(),
+        }]);
+    }
+
+    let mut page = Page::connect(shell.local_addr()).await;
+    let started_at = page.scene.revision();
+    assert!(
+        started_at > Revision(100),
+        "a new page should not replay the whole stream, but it started at revision {started_at}"
+    );
+    page.reach(runtime.scene.revision()).await;
+    assert_eq!(page.scene, runtime.scene);
+}
+
+#[tokio::test]
+async fn a_page_that_falls_behind_is_started_again_from_a_scene() {
+    let shell = shell(false).await;
+    let mut runtime = Runtime::new(&shell);
+    let mut page = Page::connect(shell.local_addr()).await;
+
+    runtime.apply(vec![Op::Open {
+        surface: web_surface("notes", ""),
+    }]);
+    // Nothing yields here, so the page's connection cannot drain any of these as they are
+    // published, and there are more than it is allowed to fall behind by.
+    for _ in 0..3000 {
+        runtime.apply(vec![Op::AppendHtml {
+            id: id("notes"),
+            chunk: "<i>.</i>".to_owned(),
+        }]);
+    }
+
+    page.reach(runtime.scene.revision()).await;
+    assert_eq!(page.scene, runtime.scene);
+    assert_eq!(page.scenes_received, 2);
+}
+
+#[tokio::test]
+async fn a_scene_the_ops_do_not_lead_to_is_sent_whole() {
+    let shell = shell(false).await;
+    let mut runtime = Runtime::new(&shell);
+    let mut page = Page::connect(shell.local_addr()).await;
+
+    runtime.apply_unreported(vec![Op::Open {
+        surface: web_surface("notes", "<p>missed</p>"),
+    }]);
+    runtime.apply(vec![Op::Raise { id: id("notes") }]);
+
+    page.reach(runtime.scene.revision()).await;
+    assert_eq!(page.scene, runtime.scene);
+    assert_eq!(page.scenes_received, 2);
+}
+
+#[tokio::test]
+async fn captions_reach_every_connected_page() {
+    let shell = shell(false).await;
+    let mut first = Page::connect(shell.local_addr()).await;
+    let mut second = Page::connect(shell.local_addr()).await;
+
+    let captions = [
+        Caption {
+            speaker: Speaker::User,
+            text: "set a".to_owned(),
+            is_final: false,
+        },
+        Caption {
+            speaker: Speaker::User,
+            text: "set a timer".to_owned(),
+            is_final: true,
+        },
+        Caption {
+            speaker: Speaker::Model,
+            text: "Done.".to_owned(),
+            is_final: true,
+        },
+    ];
+    for caption in &captions {
+        shell.handle.caption(caption.clone());
+    }
+
+    for page in [&mut first, &mut second] {
+        while page.captions.len() < captions.len() {
+            page.step().await;
+        }
+        assert_eq!(page.captions, captions);
+    }
+}
+
+#[tokio::test]
+async fn typed_lines_reach_the_runtime_in_text_mode() {
+    let mut shell = shell(true).await;
+    let mut first = Page::connect(shell.local_addr()).await;
+    let mut second = Page::connect(shell.local_addr()).await;
+    let lines = shell.lines.as_mut().unwrap();
+
+    first
+        .send(r#"{"type":"text","line":"set a timer for five minutes"}"#)
+        .await;
+    assert_eq!(
+        timeout(PATIENCE, lines.recv()).await.unwrap().as_deref(),
+        Some("set a timer for five minutes")
+    );
+
+    second.send(r#"{"type":"text","line":"thanks"}"#).await;
+    assert_eq!(
+        timeout(PATIENCE, lines.recv()).await.unwrap().as_deref(),
+        Some("thanks")
+    );
+}
+
+#[tokio::test]
+async fn a_typed_line_is_refused_when_text_mode_is_off() {
+    let shell = shell(false).await;
+    assert!(shell.lines.is_none());
+
+    let mut page = Page::connect(shell.local_addr()).await;
+    assert!(!page.text_mode);
+    page.send(r#"{"type":"text","line":"hello?"}"#).await;
+    assert_eq!(
+        page.closed().await,
+        (CloseCode::Policy, "text mode is off".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn a_message_the_shell_does_not_know_closes_the_connection() {
+    let shell = shell(true).await;
+
+    let mut page = Page::connect(shell.local_addr()).await;
+    page.send(r#"{"type":"click","x":1,"y":2}"#).await;
+    assert_eq!(
+        page.closed().await,
+        (
+            CloseCode::Policy,
+            "not a message the shell knows".to_owned()
+        )
+    );
+
+    let mut page = Page::connect(shell.local_addr()).await;
+    page.socket
+        .send(Message::binary(vec![1, 2, 3]))
+        .await
+        .unwrap();
+    assert_eq!(page.closed().await.0, CloseCode::Unsupported);
+}
+
+#[tokio::test]
+async fn the_socket_refuses_any_origin_but_the_pages_own() {
+    let shell = shell(true).await;
+    let addr = shell.local_addr();
+
+    assert_eq!(
+        handshake_status(addr, &format!("http://{addr}")).await,
+        Ok(())
+    );
+    // What a surface's document sends: its origin is opaque.
+    assert_eq!(handshake_status(addr, "null").await, Err(403));
+    assert_eq!(handshake_status(addr, "http://example.com").await, Err(403));
+    assert_eq!(
+        handshake_status(addr, &format!("http://{addr}.example.com")).await,
+        Err(403)
+    );
+}
+
+#[tokio::test]
+async fn the_page_and_everything_it_imports_are_served() {
+    let shell = shell(false).await;
+    let addr = shell.local_addr();
+
+    let (status, headers, index) = get(addr, "/").await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert!(headers.contains("content-type: text/html; charset=utf-8"));
+    assert!(headers.contains("frame-ancestors 'none'"));
+    assert!(index.contains(r#"<main id="stage">"#));
+
+    let mut pending = vec!["/shell.css".to_owned(), "/main.js".to_owned()];
+    assert!(pending.iter().all(|path| index.contains(path.as_str())));
+    let mut modules = Vec::new();
+    while let Some(path) = pending.pop() {
+        let (status, headers, body) = get(addr, &path).await;
+        assert_eq!(status, "HTTP/1.1 200 OK", "{path}");
+        let content_type = if path.ends_with(".css") {
+            "text/css"
+        } else {
+            "text/javascript"
+        };
+        assert!(
+            headers.contains(&format!("content-type: {content_type}; charset=utf-8")),
+            "{path}"
+        );
+        for import in body.split("from \"./").skip(1) {
+            let module = format!("/{}", import.split_once('"').unwrap().0);
+            if !modules.contains(&module) {
+                modules.push(module.clone());
+                pending.push(module);
+            }
+        }
+    }
+    modules.sort();
+    assert_eq!(
+        modules,
+        [
+            "/captions.js",
+            "/connection.js",
+            "/stage.js",
+            "/surface.js",
+            "/text-line.js"
+        ]
+    );
+
+    assert_eq!(get(addr, "/missing.js").await.0, "HTTP/1.1 404 Not Found");
+}
+
+#[tokio::test]
+async fn a_surface_document_is_served_sandboxed_and_cut_off_from_the_network() {
+    let shell = shell(false).await;
+
+    let (status, headers, body) = get(shell.local_addr(), "/surface").await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let policy = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-security-policy: "))
+        .unwrap();
+    assert!(policy.starts_with("sandbox allow-scripts;"));
+    assert!(policy.contains("default-src 'none';"));
+    assert!(!policy.contains("connect-src"));
+    assert!(!policy.contains("allow-same-origin"));
+    assert!(body.contains("event.source !== parent"));
+}
+
+#[tokio::test]
+async fn shutting_down_closes_pages_and_ends_the_lines() {
+    let mut shell = shell(true).await;
+    let mut lines = shell.lines.take().unwrap();
+    let mut page = Page::connect(shell.local_addr()).await;
+
+    timeout(PATIENCE, shell.shutdown()).await.unwrap().unwrap();
+
+    assert_eq!(page.closed().await.0, CloseCode::Away);
+    assert_eq!(timeout(PATIENCE, lines.recv()).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn binding_an_address_in_use_fails() {
+    let first = shell(false).await;
+    let error = Shell::bind(first.local_addr(), ShellConfig::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("failed to listen on {}", first.local_addr())
+    );
+}

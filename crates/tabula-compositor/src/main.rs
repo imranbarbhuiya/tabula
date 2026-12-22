@@ -1,12 +1,8 @@
 use std::process::ExitCode;
 
 #[cfg(target_os = "linux")]
-mod cli;
-#[cfg(target_os = "linux")]
-mod compositor;
-
-#[cfg(target_os = "linux")]
 fn main() -> ExitCode {
+    use tabula_compositor::{cli, compositor};
     use tracing_subscriber::EnvFilter;
 
     let filter = EnvFilter::try_from_default_env()
@@ -16,16 +12,16 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
-    let command = match cli::parse(std::env::args_os().skip(1)) {
-        Ok(command) => command,
+    let options = match cli::parse(std::env::args_os().skip(1)) {
+        Ok(options) => options,
         Err(err) => {
             eprintln!("tabula-compositor: {err}");
-            eprintln!("usage: tabula-compositor [-- <command> [<args>...]]");
+            eprintln!("{}", cli::USAGE);
             return ExitCode::from(2);
         }
     };
 
-    match compositor::run(command) {
+    match compositor::run(options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!("{}", with_causes(&err));

@@ -1,7 +1,6 @@
 use std::time::Instant;
 
 use smithay::{
-    backend::renderer::utils::with_renderer_surface_state,
     desktop::{PopupManager, Space, Window, WindowSurfaceType},
     input::{SeatState, keyboard, keyboard::KeyboardHandle, pointer::PointerHandle},
     reexports::wayland_server::{
@@ -9,15 +8,22 @@ use smithay::{
         backend::{ClientData, ClientId, DisconnectReason},
         protocol::wl_surface::WlSurface,
     },
-    utils::{Logical, Point, SERIAL_COUNTER},
+    utils::{Logical, Point},
     wayland::{
         compositor::{CompositorClientState, CompositorState},
         selection::data_device::DataDeviceState,
-        shell::xdg::XdgShellState,
+        shell::xdg::{XdgShellState, decoration::XdgDecorationState},
         shm::ShmState,
     },
 };
+use tabula_scene::Layout;
 use tracing::info;
+
+use super::windows::ClientWindow;
+use crate::{
+    arrange::{Arranger, Plan},
+    control::Server,
+};
 
 const KEY_REPEAT_DELAY_MS: i32 = 200;
 const KEY_REPEAT_RATE_HZ: i32 = 25;
@@ -26,12 +32,22 @@ pub struct State {
     pub start_time: Instant,
     pub display_handle: DisplayHandle,
 
+    /// The windows on screen, where the plan puts them.
     pub space: Space<Window>,
-    /// Toplevels that exist but have not committed their first buffer.
-    pub unmapped: Vec<Window>,
+    /// Every toplevel, oldest first, on screen or not.
+    pub windows: Vec<ClientWindow>,
+    pub windows_opened: u64,
     pub popups: PopupManager,
 
+    pub layout: Layout,
+    pub arranger: Arranger,
+    /// The plan the windows were last arranged by.
+    pub plan: Plan,
+    pub control: Server,
+
     pub keyboard: KeyboardHandle<Self>,
+    /// The surface the plan last gave the keyboard to.
+    pub keyboard_target: Option<WlSurface>,
     pub pointer: PointerHandle<Self>,
 
     pub compositor_state: CompositorState,
@@ -42,7 +58,11 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(display_handle: DisplayHandle) -> Result<Self, keyboard::Error> {
+    pub fn new(
+        display_handle: DisplayHandle,
+        layout: Layout,
+        control: Server,
+    ) -> Result<Self, keyboard::Error> {
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat0");
         let keyboard = seat.add_keyboard(
@@ -52,12 +72,21 @@ impl State {
         )?;
         let pointer = seat.add_pointer();
 
+        // The global lives in the display; nothing here needs the handle to it.
+        XdgDecorationState::new::<Self>(&display_handle);
+
         Ok(Self {
             start_time: Instant::now(),
             space: Space::default(),
-            unmapped: Vec::new(),
+            windows: Vec::new(),
+            windows_opened: 0,
             popups: PopupManager::default(),
+            layout,
+            arranger: Arranger::default(),
+            plan: Plan::default(),
+            control,
             keyboard,
+            keyboard_target: None,
             pointer,
             compositor_state: CompositorState::new::<Self>(&display_handle),
             xdg_shell_state: XdgShellState::new::<Self>(&display_handle),
@@ -68,51 +97,8 @@ impl State {
         })
     }
 
-    pub fn mapped_window(&self, toplevel: &WlSurface) -> Option<&Window> {
-        self.space
-            .elements()
-            .find(|window| is_toplevel(window, toplevel))
-    }
-
-    /// Maps a pending toplevel once its surface has a buffer.
-    pub fn map_if_ready(&mut self, surface: &WlSurface) {
-        let Some(index) = self
-            .unmapped
-            .iter()
-            .position(|window| is_toplevel(window, surface))
-        else {
-            return;
-        };
-        let has_buffer = with_renderer_surface_state(surface, |state| state.buffer().is_some());
-        if has_buffer != Some(true) {
-            return;
-        }
-
-        let window = self.unmapped.swap_remove(index);
-        let size = window.geometry().size;
-        self.space.map_element(window.clone(), (0, 0), false);
-        info!(width = size.w, height = size.h, "toplevel mapped");
-        self.focus(Some(&window));
-    }
-
-    /// Gives keyboard focus to `window` and raises it, or clears the focus.
-    pub fn focus(&mut self, window: Option<&Window>) {
-        if let Some(window) = window {
-            self.space.raise_element(window, true);
-        }
-        for toplevel in self.space.elements().filter_map(Window::toplevel) {
-            toplevel.send_pending_configure();
-        }
-
-        let surface = window
-            .and_then(Window::toplevel)
-            .map(|toplevel| toplevel.wl_surface().clone());
-        let keyboard = self.keyboard.clone();
-        keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
-    }
-
     /// The surface under `position` and that surface's origin, both in
-    /// global coordinates.
+    /// global coordinates. Only windows on screen are found.
     pub fn surface_under(
         &self,
         position: Point<f64, Logical>,
@@ -122,12 +108,6 @@ impl State {
             window.surface_under(position - location.to_f64(), WindowSurfaceType::ALL)?;
         Some((surface, (offset + location).to_f64()))
     }
-}
-
-pub fn is_toplevel(window: &Window, surface: &WlSurface) -> bool {
-    window
-        .toplevel()
-        .is_some_and(|toplevel| toplevel.wl_surface() == surface)
 }
 
 #[derive(Default)]

@@ -82,6 +82,7 @@ pub fn init(
         WinitEvent::Resized { size, .. } => {
             let output = &data.output.output;
             output.change_current_state(Some(mode(size)), None, None, None);
+            data.state.arrange();
         }
         WinitEvent::Redraw => data.output.repaint = Repaint::Everything,
         WinitEvent::Input(event) => data.state.process_input_event(event),

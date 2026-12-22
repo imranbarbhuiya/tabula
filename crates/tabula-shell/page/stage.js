@@ -1,0 +1,199 @@
+import { WebSurface } from "./surface.js";
+
+/**
+ * @typedef {import("./surface.js").Placement} Placement
+ * @typedef {{kind: "web", html: string} | {kind: "client", app_id: string}} Content
+ * @typedef {{id: string, title: string, content: Content, placement: Placement}} Surface
+ * @typedef {{revision: number, surfaces: Surface[], focus: string | null}} Scene
+ * @typedef {{op: "open", surface: Surface}
+ *   | {op: "close", id: string}
+ *   | {op: "set_content", id: string, content: Content}
+ *   | {op: "append_html", id: string, chunk: string}
+ *   | {op: "set_title", id: string, title: string}
+ *   | {op: "place", id: string, placement: Placement}
+ *   | {op: "raise", id: string}
+ *   | {op: "focus", id: string | null}} Op
+ */
+
+/**
+ * A surface of the scene. `view` is what the page draws for it: nothing for a client surface,
+ * which the compositor draws.
+ *
+ * @typedef {object} Entry
+ * @property {string} id
+ * @property {string} title
+ * @property {Placement} placement
+ * @property {WebSurface | null} view
+ */
+
+/** The page's copy of the scene, kept in step with the frames that render it. */
+export class Stage {
+  /** @type {Entry[]} */
+  #entries = [];
+  /** @type {string | null} */
+  #focus = null;
+  #root;
+  #releaseFocus;
+
+  /** The revision of the scene on screen, or -1 before the first scene. */
+  revision = -1;
+
+  /**
+   * @param {HTMLElement} root
+   * @param {() => void} releaseFocus Called when the scene focuses nothing the page draws.
+   */
+  constructor(root, releaseFocus) {
+    this.#root = root;
+    this.#releaseFocus = releaseFocus;
+  }
+
+  /**
+   * Replaces the whole scene, keeping the frame of every surface whose document is unchanged or
+   * has only grown.
+   *
+   * @param {Scene} scene
+   */
+  reset(scene) {
+    const previous = new Map(this.#entries.map((entry) => [entry.id, entry]));
+    this.#entries = scene.surfaces.map((surface) => {
+      const entry = previous.get(surface.id);
+      if (!entry) return this.#open(surface);
+      previous.delete(surface.id);
+      entry.title = surface.title;
+      entry.placement = surface.placement;
+      entry.view?.retitle(surface.title);
+      entry.view?.place(surface.placement);
+      this.#show(entry, surface.content);
+      return entry;
+    });
+    for (const entry of previous.values()) entry.view?.remove();
+    this.#restack();
+    this.#setFocus(scene.focus);
+    this.revision = scene.revision;
+  }
+
+  /**
+   * Applies the ops of one patch. Throws when they do not follow the scene on screen, which
+   * leaves the stage in need of a fresh scene.
+   *
+   * @param {number} revision The revision the ops lead to.
+   * @param {Op[]} ops
+   */
+  apply(revision, ops) {
+    if (revision !== this.revision + 1) {
+      throw new Error(`ops lead to revision ${revision} but the stage is at ${this.revision}`);
+    }
+    for (const op of ops) this.#applyOp(op);
+    this.revision = revision;
+  }
+
+  /** @param {Op} op */
+  #applyOp(op) {
+    switch (op.op) {
+      case "open":
+        if (this.#entries.some((entry) => entry.id === op.surface.id)) {
+          throw new Error(`surface ${op.surface.id} is already open`);
+        }
+        this.#entries.push(this.#open(op.surface));
+        this.#restack();
+        break;
+      case "close": {
+        const entry = this.#entry(op.id);
+        entry.view?.remove();
+        this.#entries.splice(this.#entries.indexOf(entry), 1);
+        this.#restack();
+        if (this.#focus === op.id) this.#setFocus(null);
+        break;
+      }
+      case "set_content":
+        this.#show(this.#entry(op.id), op.content, true);
+        this.#restack();
+        break;
+      case "append_html": {
+        const { view } = this.#entry(op.id);
+        if (!view) throw new Error(`surface ${op.id} has no html to append to`);
+        view.append(op.chunk);
+        break;
+      }
+      case "set_title": {
+        const entry = this.#entry(op.id);
+        entry.title = op.title;
+        entry.view?.retitle(op.title);
+        break;
+      }
+      case "place": {
+        const entry = this.#entry(op.id);
+        entry.placement = op.placement;
+        entry.view?.place(op.placement);
+        break;
+      }
+      case "raise": {
+        const entry = this.#entry(op.id);
+        this.#entries.splice(this.#entries.indexOf(entry), 1);
+        this.#entries.push(entry);
+        this.#restack();
+        break;
+      }
+      case "focus":
+        if (op.id !== null) this.#entry(op.id);
+        this.#setFocus(op.id);
+        break;
+      default:
+        throw new Error(`unknown op ${JSON.stringify(op)}`);
+    }
+  }
+
+  /**
+   * @param {Surface} surface
+   * @returns {Entry}
+   */
+  #open({ id, title, placement, content }) {
+    /** @type {Entry} */
+    const entry = { id, title, placement, view: null };
+    this.#show(entry, content);
+    return entry;
+  }
+
+  /**
+   * Makes `entry` show `content`.
+   *
+   * @param {Entry} entry
+   * @param {Content} content
+   * @param {boolean} [fresh] Whether html starts a new document even if it continues the old one.
+   */
+  #show(entry, content, fresh = false) {
+    if (content.kind !== "web") {
+      entry.view?.remove();
+      entry.view = null;
+    } else if (!entry.view) {
+      entry.view = new WebSurface(this.#root, { ...entry, html: content.html });
+    } else if (fresh) {
+      entry.view.replace(content.html);
+    } else {
+      entry.view.sync(content.html);
+    }
+  }
+
+  /**
+   * @param {string} id
+   * @returns {Entry}
+   */
+  #entry(id) {
+    const entry = this.#entries.find((candidate) => candidate.id === id);
+    if (!entry) throw new Error(`no surface ${id}`);
+    return entry;
+  }
+
+  // Frames are never reordered in the document, because moving a frame reloads it.
+  #restack() {
+    this.#entries.forEach((entry, index) => entry.view?.stack(index));
+  }
+
+  /** @param {string | null} id */
+  #setFocus(id) {
+    this.#focus = id;
+    const view = id === null ? null : this.#entry(id).view;
+    if (view) view.focus();
+    else this.#releaseFocus();
+  }
+}

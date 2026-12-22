@@ -1,15 +1,20 @@
 use smithay::{
     backend::renderer::utils::on_commit_buffer_handler,
     delegate_compositor, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
-    delegate_xdg_shell,
+    delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{
-        PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy, Window,
+        PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy,
         find_popup_root_surface,
     },
     input::{Seat, SeatHandler, SeatState, pointer::Focus},
-    reexports::wayland_server::{
-        Client, Resource,
-        protocol::{wl_buffer::WlBuffer, wl_seat::WlSeat, wl_surface::WlSurface},
+    reexports::{
+        wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
+        wayland_server::{
+            Client, Resource,
+            protocol::{
+                wl_buffer::WlBuffer, wl_output::WlOutput, wl_seat::WlSeat, wl_surface::WlSurface,
+            },
+        },
     },
     utils::Serial,
     wayland::{
@@ -28,13 +33,14 @@ use smithay::{
         },
         shell::xdg::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+            decoration::XdgDecorationHandler,
         },
         shm::{ShmHandler, ShmState},
     },
 };
-use tracing::{info, warn};
+use tracing::warn;
 
-use super::state::{ClientState, State, is_toplevel};
+use super::state::{ClientState, State};
 
 impl CompositorHandler for State {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -56,36 +62,35 @@ impl CompositorHandler for State {
             while let Some(parent) = get_parent(&root) {
                 root = parent;
             }
-            let window = self
-                .mapped_window(&root)
-                .or_else(|| self.unmapped.iter().find(|w| is_toplevel(w, &root)));
-            if let Some(window) = window {
+            if let Some(window) = self.window_of(&root) {
                 window.on_commit();
             }
         }
 
         self.popups.commit(surface);
-        self.send_initial_configure(surface);
-        self.map_if_ready(surface);
+        self.toplevel_committed(surface);
+        self.configure_new_popup(surface);
     }
 }
 
 impl State {
-    /// xdg surfaces may only attach a buffer after acking a first configure,
-    /// which is owed in reply to their first, buffer-less commit.
-    fn send_initial_configure(&self, surface: &WlSurface) {
-        if let Some(window) = self.unmapped.iter().find(|w| is_toplevel(w, surface)) {
-            if let Some(toplevel) = window.toplevel()
-                && !toplevel.is_initial_configure_sent()
-            {
-                toplevel.send_configure();
-            }
-        } else if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface)
+    /// A popup may only attach a buffer after acking a first configure, which
+    /// is owed in reply to its first, buffer-less commit.
+    fn configure_new_popup(&self, surface: &WlSurface) {
+        if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface)
             && !popup.is_initial_configure_sent()
             && let Err(err) = popup.send_configure()
         {
             warn!("failed to configure a popup: {err}");
         }
+    }
+}
+
+/// Answers a request the scene overrules by telling the client its state again, unchanged.
+/// Before the toplevel's first commit there is nothing to repeat; that commit gets the answer.
+fn restate(toplevel: &ToplevelSurface) {
+    if toplevel.is_initial_configure_sent() {
+        toplevel.send_configure();
     }
 }
 
@@ -105,19 +110,31 @@ impl XdgShellHandler for State {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        self.unmapped.push(Window::new_wayland_window(surface));
+        self.track(surface);
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        let surface = surface.wl_surface();
-        self.unmapped.retain(|window| !is_toplevel(window, surface));
+        self.untrack(surface.wl_surface());
+    }
 
-        if let Some(window) = self.mapped_window(surface).cloned() {
-            self.space.unmap_elem(&window);
-            info!("toplevel unmapped");
-            let topmost = self.space.elements().next_back().cloned();
-            self.focus(topmost.as_ref());
-        }
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        State::app_id_changed(self, &surface);
+    }
+
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        restate(&surface);
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        restate(&surface);
+    }
+
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
+        restate(&surface);
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        restate(&surface);
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
@@ -169,6 +186,23 @@ impl XdgShellHandler for State {
     }
 }
 
+impl XdgDecorationHandler for State {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(DecorationMode::ServerSide);
+        });
+        restate(&toplevel);
+    }
+
+    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecorationMode) {
+        restate(&toplevel);
+    }
+
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        restate(&toplevel);
+    }
+}
+
 impl SeatHandler for State {
     type KeyboardFocus = WlSurface;
     type PointerFocus = WlSurface;
@@ -202,6 +236,7 @@ impl OutputHandler for State {}
 delegate_compositor!(State);
 delegate_shm!(State);
 delegate_xdg_shell!(State);
+delegate_xdg_decoration!(State);
 delegate_seat!(State);
 delegate_data_device!(State);
 delegate_output!(State);

@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+  // The shell hands over one port and then writes the surface's document through it: a string
+  // is the next piece of html, null ends the document. Opening the document drops this
+  // listener, so nothing but the port can write here afterwards, and the port is out of reach
+  // of the document's own scripts.
+  addEventListener("message", (event) => {
+    const [port] = event.ports;
+    if (event.source !== parent || !port) return;
+
+    document.open();
+    document.write(
+      "<!doctype html><style>:where(:root){color-scheme:dark;font-family:system-ui,sans-serif}</style>",
+    );
+
+    let reported = false;
+    port.onmessage = ({ data }) => {
+      if (data === null) document.close();
+      else document.write(data);
+      if (!reported) {
+        reported = true;
+        requestAnimationFrame(() => port.postMessage(null));
+      }
+    };
+  });
+</script>

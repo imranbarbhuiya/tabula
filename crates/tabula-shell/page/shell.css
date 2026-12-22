@@ -1,0 +1,106 @@
+:root {
+  color-scheme: dark;
+  --stage: #08090b;
+  --ink: #f4f5f7;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: var(--stage);
+  color: var(--ink);
+  font-family: system-ui, sans-serif;
+}
+
+#stage {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+}
+
+.surface {
+  position: absolute;
+  overflow: hidden;
+  background: var(--stage);
+}
+
+.surface > iframe {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+
+/* A replacement document renders unseen on top of the one it replaces until it has painted. */
+.surface > iframe.incoming {
+  opacity: 0;
+  pointer-events: none;
+}
+
+#overlay {
+  position: fixed;
+  inset: auto 0 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1.2vh;
+  padding: 0 6vw 2.4vh;
+  pointer-events: none;
+}
+
+#captions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.6vh;
+  font-size: clamp(1.1rem, 2.1vw, 2.75rem);
+  line-height: 1.3;
+}
+
+.caption {
+  max-width: 34em;
+  padding: 0.2em 0.7em;
+  border-radius: 0.35em;
+  background: rgb(0 0 0 / 0.78);
+  backdrop-filter: blur(12px);
+  color: #fff;
+  text-align: center;
+  text-wrap: balance;
+  transition: opacity 0.6s ease;
+}
+
+.caption[data-speaker="user"] {
+  color: rgb(255 255 255 / 0.66);
+  font-style: italic;
+}
+
+.caption.fading {
+  opacity: 0;
+}
+
+#text-line {
+  width: min(64vw, 56rem);
+  padding: 0.5em 0.9em;
+  border: 0;
+  border-radius: 0.5em;
+  outline: none;
+  background: rgb(28 30 35 / 0.82);
+  backdrop-filter: blur(12px);
+  color: var(--ink);
+  font: inherit;
+  font-size: clamp(1rem, 1.4vw, 1.75rem);
+  pointer-events: auto;
+}
+
+#text-line::placeholder {
+  color: rgb(255 255 255 / 0.38);
+}
+
+#text-line:focus {
+  background: rgb(38 41 48 / 0.92);
+}

@@ -1,0 +1,24 @@
+[package]
+name = "tabula-shell"
+description = "The full-screen page that renders the scene's web surfaces, and the server that feeds it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
+serde.workspace = true
+serde_json.workspace = true
+tabula-live = { path = "../tabula-live" }
+tabula-scene = { path = "../tabula-scene" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+tokio = { workspace = true, features = ["io-util"] }
+tokio-tungstenite = "0.29"

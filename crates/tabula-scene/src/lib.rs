@@ -12,11 +12,16 @@
 //!
 //! Every type serialises to flat JSON with snake_case tags, the form a language model emits as
 //! tool-call arguments. Unknown fields and invalid values are rejected on deserialisation.
+//!
+//! [`Scene::layout`] gives the [`Layout`]: where every surface goes and which one has focus,
+//! without what the surfaces show. It is what a compositor arranges the screen from.
 
+mod layout;
 mod patch;
 mod scene;
 mod surface;
 
+pub use layout::{Layout, LayoutContent, LayoutError, LayoutSurface};
 pub use patch::{Op, OpError, Patch, PatchError};
 pub use scene::{Revision, Scene};
 pub use surface::{Content, EmptySurfaceId, Placement, Region, RegionError, Surface, SurfaceId};

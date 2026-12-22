@@ -1,11 +1,14 @@
+mod controller;
 mod handlers;
 mod input;
 mod nested;
 mod state;
+mod windows;
 
 use std::{
     ffi::{OsStr, OsString},
-    io,
+    fs, io,
+    path::{Path, PathBuf},
     process::Command,
     sync::Arc,
     thread,
@@ -22,16 +25,24 @@ use smithay::{
     },
     wayland::socket::ListeningSocketSource,
 };
+use tabula_scene::Layout;
 use tracing::{info, warn};
 
 use self::{
     nested::NestedOutput,
     state::{ClientState, State},
 };
-use crate::cli::ClientCommand;
+use crate::cli::{ClientCommand, Options};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("failed to read the layout from `{}`", path.display())]
+    ReadLayout { path: PathBuf, source: io::Error },
+    #[error("`{}` does not hold a layout", path.display())]
+    ParseLayout {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
     #[error("failed to set up the event loop")]
     EventLoop(#[from] calloop::Error),
     #[error("failed to create the Wayland display")]
@@ -44,6 +55,10 @@ pub enum Error {
     HostWindow(#[from] winit::Error),
     #[error("failed to create the Wayland socket")]
     Socket(#[from] BindError),
+    #[error("XDG_RUNTIME_DIR is not set, so there is nowhere to put the control socket")]
+    NoRuntimeDir,
+    #[error("failed to listen for the controller at `{}`", path.display())]
+    ControlSocket { path: PathBuf, source: io::Error },
     #[error("failed to start `{}`", program.display())]
     Spawn {
         program: OsString,
@@ -63,7 +78,7 @@ impl<S> From<calloop::InsertError<S>> for Error {
 ///
 /// The display stays outside [`State`] because dispatching client requests
 /// borrows both at once.
-pub struct LoopData {
+pub(crate) struct LoopData {
     state: State,
     display: Display<State>,
     output: NestedOutput,
@@ -72,14 +87,29 @@ pub struct LoopData {
 }
 
 /// Runs the compositor until the host window is closed.
-pub fn run(command: Option<ClientCommand>) -> Result<(), Error> {
+pub fn run(options: Options) -> Result<(), Error> {
+    let Options {
+        layout,
+        control_socket,
+        command,
+    } = options;
+    let layout = match layout {
+        Some(path) => read_layout(&path)?,
+        None => Layout::default(),
+    };
+
     let mut event_loop: EventLoop<LoopData> = EventLoop::try_new()?;
     let handle = event_loop.handle();
 
     let mut display = Display::new()?;
-    let mut state = State::new(display.handle())?;
+    let socket = ListeningSocketSource::new_auto()?;
+    let socket_name = socket.socket_name().to_os_string();
+    let control = controller::bind(control_socket, &socket_name)?;
+
+    let mut state = State::new(display.handle(), layout, control)?;
     let output = nested::init(&handle, &mut state)?;
-    let socket_name = listen(&handle, &mut display)?;
+    listen(&handle, &mut display, socket)?;
+    controller::watch(&handle, &state.control)?;
 
     if let Some(command) = command {
         spawn_client(command, &socket_name)?;
@@ -95,6 +125,7 @@ pub fn run(command: Option<ClientCommand>) -> Result<(), Error> {
     event_loop.run(None, &mut data, |data| {
         data.state.space.refresh();
         data.state.popups.cleanup();
+        data.state.control.flush();
         if let Err(err) = data.display.flush_clients() {
             warn!("failed to flush events to clients: {err}");
         }
@@ -103,14 +134,25 @@ pub fn run(command: Option<ClientCommand>) -> Result<(), Error> {
     data.failure.map_or(Ok(()), Err)
 }
 
-/// Opens the Wayland socket and wires client connections and requests into
-/// the event loop. Returns the socket's name.
+fn read_layout(path: &Path) -> Result<Layout, Error> {
+    let json = fs::read(path).map_err(|source| Error::ReadLayout {
+        path: path.to_owned(),
+        source,
+    })?;
+    serde_json::from_slice(&json).map_err(|source| Error::ParseLayout {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+/// Wires client connections on the Wayland socket and their requests into
+/// the event loop.
 fn listen(
     handle: &LoopHandle<'static, LoopData>,
     display: &mut Display<State>,
-) -> Result<OsString, Error> {
-    let socket = ListeningSocketSource::new_auto()?;
-    let socket_name = socket.socket_name().to_os_string();
+    socket: ListeningSocketSource,
+) -> Result<(), Error> {
+    info!(socket = %socket.socket_name().display(), "listening for Wayland clients");
 
     handle.insert_source(socket, |stream, _, data| {
         let client = Arc::new(ClientState::default());
@@ -131,9 +173,7 @@ fn listen(
             Ok(PostAction::Continue)
         },
     )?;
-
-    info!(socket = %socket_name.display(), "listening for Wayland clients");
-    Ok(socket_name)
+    Ok(())
 }
 
 fn spawn_client(command: ClientCommand, socket_name: &OsStr) -> Result<(), Error> {
