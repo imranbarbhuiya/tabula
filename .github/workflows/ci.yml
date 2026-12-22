@@ -71,6 +71,9 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
       - run: node crates/tabula-shell/tests/browser/check.mjs
+      - run: cargo build -p tabula-agent --example canned --locked
+      - name: Check the agent runtime in the same browser, with canned models
+        run: node crates/tabula-agent/tests/browser/check.mjs
       - name: Keep the screenshots of a failed run
         if: failure()
         uses: actions/upload-artifact@v7

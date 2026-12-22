@@ -159,6 +159,50 @@ async fn media_and_interrupt_inputs_match_their_steps() {
 }
 
 #[tokio::test]
+async fn a_notice_matches_its_step_by_its_text() {
+    let mut session = connect(vec![
+        Step::Expect(Matcher::Notice("the guide is finished".to_owned())),
+        Step::Emit(model_says("There it is.")),
+    ])
+    .await;
+
+    session
+        .send(Input::Notice("the guide is finished".to_owned()))
+        .await
+        .unwrap();
+
+    assert_eq!(next(&mut session).await, model_says("There it is."));
+    assert!(session.next_event().await.is_none());
+}
+
+#[tokio::test]
+async fn a_notice_and_a_typed_line_with_the_same_text_are_not_each_other() {
+    for (expected, sent, message) in [
+        (
+            Matcher::Notice("lights off".to_owned()),
+            text("lights off"),
+            r#"script step 0: expected a notice "lights off", received text "lights off""#,
+        ),
+        (
+            Matcher::Text("lights off".to_owned()),
+            Input::Notice("lights off".to_owned()),
+            r#"script step 0: expected text "lights off", received a notice "lights off""#,
+        ),
+    ] {
+        let mut session = connect(vec![Step::Expect(expected)]).await;
+
+        session.send(sent).await.unwrap();
+
+        let error = session
+            .next_event()
+            .await
+            .expect("a mismatch must not close the session silently")
+            .expect_err("a mismatch must fail the session");
+        assert_eq!(error.to_string(), message);
+    }
+}
+
+#[tokio::test]
 async fn an_unexpected_input_fails_the_session_with_both_sides_named() {
     let mut session = connect(vec![
         Step::Emit(model_says("Hello.")),

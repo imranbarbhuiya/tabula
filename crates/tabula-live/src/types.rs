@@ -257,6 +257,11 @@ pub enum Input {
     },
     /// Cut the model off mid-speech.
     Interrupt,
+    /// Something the system tells the model that the user did not say and
+    /// cannot see: work it started has finished or failed, a device was
+    /// plugged in. The model may answer it by speaking or by calling tools,
+    /// as it would answer the user.
+    Notice(String),
 }
 
 impl fmt::Display for Input {
@@ -279,6 +284,7 @@ impl fmt::Display for Input {
                 write!(f, "a tool result for call {call_id:?} with output {output}")
             }
             Self::Interrupt => f.write_str("an interrupt"),
+            Self::Notice(text) => write!(f, "a notice {text:?}"),
         }
     }
 }

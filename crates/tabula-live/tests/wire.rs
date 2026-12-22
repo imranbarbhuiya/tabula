@@ -108,6 +108,19 @@ fn inputs_round_trip_through_their_json_shape() {
 }
 
 #[test]
+fn a_notice_has_a_json_shape_of_its_own_as_an_input_and_as_a_step() {
+    let notice = Input::Notice("The document for surface `guide` is finished.".to_owned());
+    let pinned = json!({ "notice": "The document for surface `guide` is finished." });
+    assert_eq!(serde_json::to_value(&notice).unwrap(), pinned);
+    assert_eq!(serde_json::from_value::<Input>(pinned).unwrap(), notice);
+
+    let step = Step::Expect(Matcher::Notice("a keyboard was connected".to_owned()));
+    let pinned = json!({ "expect": { "notice": "a keyboard was connected" } });
+    assert_eq!(serde_json::to_value(&step).unwrap(), pinned);
+    assert_eq!(serde_json::from_value::<Step>(pinned).unwrap(), step);
+}
+
+#[test]
 fn a_session_config_round_trips_through_its_json_shape() {
     let config = SessionConfig {
         instructions: "Be brief.".to_owned(),

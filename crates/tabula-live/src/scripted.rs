@@ -55,6 +55,8 @@ pub enum Matcher {
     /// Any video frame.
     Video,
     Interrupt,
+    /// A notice with exactly this text.
+    Notice(String),
 }
 
 /// Keeps an explicit `null` as `Some(Value::Null)`, where the derived
@@ -66,7 +68,8 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, 
 impl Matcher {
     pub fn matches(&self, input: &Input) -> bool {
         match (self, input) {
-            (Self::Text(expected), Input::Text(text)) => expected == text,
+            (Self::Text(expected), Input::Text(text))
+            | (Self::Notice(expected), Input::Notice(text)) => expected == text,
             (
                 Self::ToolResult {
                     call_id: expected_id,
@@ -102,6 +105,7 @@ impl fmt::Display for Matcher {
             Self::Audio => f.write_str("an audio frame"),
             Self::Video => f.write_str("a video frame"),
             Self::Interrupt => f.write_str("an interrupt"),
+            Self::Notice(text) => write!(f, "a notice {text:?}"),
         }
     }
 }

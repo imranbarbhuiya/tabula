@@ -1,0 +1,28 @@
+[package]
+name = "tabula-agent"
+description = "The agent runtime: a text-mode live provider, the tools the agent writes the screen with, and the binary that starts them."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "tabula"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tabula-live = { path = "../tabula-live" }
+tabula-model = { path = "../tabula-model" }
+tabula-scene = { path = "../tabula-scene" }
+tabula-shell = { path = "../tabula-shell" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+tokio-tungstenite = "0.29"

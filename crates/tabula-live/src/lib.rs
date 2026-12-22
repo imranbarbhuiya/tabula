@@ -1,6 +1,7 @@
 //! The contract between the system and a live model: a full-duplex session
-//! where audio, video, typed text and tool results flow in while speech,
-//! transcripts and tool calls flow out, with no fixed turn-taking.
+//! where audio, video, typed text, tool results and notices from the system
+//! flow in while speech, transcripts and tool calls flow out, with no fixed
+//! turn-taking.
 //!
 //! [`Provider::connect`] opens a [`Session`]. [`ScriptedProvider`] is a
 //! deterministic provider that plays a [`Script`] and needs no network.
