@@ -853,8 +853,8 @@ fn the_pointer_keeps_one_clock_when_a_window_moves_under_it() {
 }
 
 #[test]
-fn the_compositor_stops_when_its_host_goes_away() {
-    if !enabled("the_compositor_stops_when_its_host_goes_away") {
+fn the_compositor_does_not_outlive_its_host() {
+    if !enabled("the_compositor_does_not_outlive_its_host") {
         return;
     }
     let mut session = Session::start("host-gone");

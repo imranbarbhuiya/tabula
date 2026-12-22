@@ -311,23 +311,31 @@ fn lock(path: &Path) -> io::Result<File> {
 ///
 /// A socket gets its permissions from the umask when it is bound, so it is bound out of reach,
 /// inside a directory nobody else can enter, made private, and only then moved into place.
-/// The caller holds the lock, so the directory is nobody else's.
+/// The caller holds the lock, so the directory is nobody else's. Only what an earlier bind
+/// could have left in it is cleared; anything else there stops the bind.
 fn bind_private(path: &Path) -> io::Result<UnixListener> {
     let staging = with_suffix(path, ".new");
-    match fs::remove_dir_all(&staging) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-        _ => {}
-    }
+    let staged = staging.join("s");
+    clear_staging(&staging, &staged)?;
     DirBuilder::new().mode(0o700).create(&staging)?;
 
-    let staged = staging.join("s");
     let bound = UnixListener::bind(&staged).and_then(|listener| {
         fs::set_permissions(&staged, fs::Permissions::from_mode(0o600))?;
         fs::rename(&staged, path)?;
         Ok(listener)
     });
-    let _ = fs::remove_dir_all(&staging);
+    let _ = clear_staging(&staging, &staged);
     bound
+}
+
+fn clear_staging(staging: &Path, staged: &Path) -> io::Result<()> {
+    for removed in [fs::remove_file(staged), fs::remove_dir(staging)] {
+        match removed {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn parse(line: Line) -> Result<Option<Request>, String> {

@@ -954,8 +954,8 @@ async fn every_history_the_documented_loop_builds_is_one_the_api_accepts() {
             { "role": "user", "content": [not_run("toolu_12"), said("Then both, please.")] },
             { "role": "assistant", "content": [reasoning, call("toolu_04"), call("toolu_05")] },
             { "role": "user", "content": [
-                { "type": "tool_result", "tool_use_id": "toolu_05", "content": "rain" },
                 { "type": "tool_result", "tool_use_id": "toolu_04", "content": "sun" },
+                { "type": "tool_result", "tool_use_id": "toolu_05", "content": "rain" },
                 said("It is 09:14.")
             ] },
             { "role": "assistant", "content": [said("Sunny in both.")] },

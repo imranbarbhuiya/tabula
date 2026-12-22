@@ -33,13 +33,15 @@
       childList: true,
     });
 
+    // Whitespace between tags makes a text node, which is not yet anything to show.
+    const hasContent = (body) => Boolean(body?.firstElementChild || body?.textContent.trim());
     let reported = false;
     port.onmessage = ({ data }) => {
       if (data === null) document.close();
       else document.write(data);
       // Until the body has something in it there is nothing to show in place of the document
       // this one replaces, unless this one is complete and is simply empty.
-      if (!reported && (data === null || document.body?.firstChild)) {
+      if (!reported && (data === null || hasContent(document.body))) {
         reported = true;
         requestAnimationFrame(() => port.postMessage("painted"));
       }

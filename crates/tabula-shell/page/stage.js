@@ -66,7 +66,9 @@ export class Stage {
    */
   reset(epoch, scene) {
     if (epoch === this.#epoch && scene.revision <= this.revision) return;
-    this.#epoch = epoch;
+    // Without an epoch nothing is skipped, so a reset that fails part-way leaves the stage
+    // asking for a scene instead of trusting a half-built one.
+    this.#epoch = null;
     const previous = new Map(this.#entries.map((entry) => [entry.id, entry]));
     this.#entries = scene.surfaces.map((surface) => {
       const entry = previous.get(surface.id);
@@ -83,6 +85,7 @@ export class Stage {
     this.#restack();
     this.#setFocus(scene.focus);
     this.revision = scene.revision;
+    this.#epoch = epoch;
   }
 
   /**

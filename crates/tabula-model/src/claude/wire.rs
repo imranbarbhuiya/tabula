@@ -105,11 +105,11 @@ fn messages(history: &[Message]) -> Vec<Value> {
     let mut open_calls = Vec::new();
     turns
         .iter()
-        .map(|turn| match turn.role {
+        .filter_map(|turn| match turn.role {
             Role::User => {
                 let content = user_content(&turn.blocks, &open_calls);
                 open_calls.clear();
-                json!({ "role": "user", "content": content })
+                (!content.is_empty()).then(|| json!({ "role": "user", "content": content }))
             }
             Role::Assistant => {
                 open_calls = turn
@@ -121,7 +121,7 @@ fn messages(history: &[Message]) -> Vec<Value> {
                     })
                     .collect();
                 let content: Vec<Value> = turn.blocks.iter().copied().map(content_block).collect();
-                json!({ "role": "assistant", "content": content })
+                Some(json!({ "role": "assistant", "content": content }))
             }
         })
         .collect()
@@ -136,25 +136,26 @@ fn is_sent(block: &Block) -> bool {
     }
 }
 
-/// The API wants a result for every call of the turn before, and wants the
-/// results ahead of anything else in the message.
+/// The API wants exactly one result for every call of the turn before, ahead of anything
+/// else in the message, and refuses a result for any other call. A result that answers no
+/// call of that turn, or answers one a second time, is not sent.
 fn user_content(blocks: &[&Block], open_calls: &[&str]) -> Vec<Value> {
     let (results, rest): (Vec<_>, Vec<_>) = blocks
         .iter()
         .copied()
         .partition(|block| matches!(block, Block::ToolResult { .. }));
-    let answered = |id: &str| {
+    let result_of = |id: &str| {
         results
             .iter()
-            .any(|block| matches!(block, Block::ToolResult { call_id, .. } if call_id == id))
+            .copied()
+            .find(|block| matches!(block, Block::ToolResult { call_id, .. } if call_id == id))
     };
-    let not_run = open_calls
+    open_calls
         .iter()
-        .filter(|id| !answered(id))
-        .map(|id| tool_result(id, NOT_RUN, true));
-    let results = results.iter().copied().map(content_block);
-    results
-        .chain(not_run)
+        .map(|id| match result_of(id) {
+            Some(result) => content_block(result),
+            None => tool_result(id, NOT_RUN, true),
+        })
         .chain(rest.into_iter().map(content_block))
         .collect()
 }
@@ -342,6 +343,7 @@ mod tests {
                     text("Let me check the weather."),
                     text(""),
                     call("toolu_abc123"),
+                    call("toolu_def456"),
                 ]),
                 user(vec![
                     result("toolu_abc123", "72°F and sunny", false),
@@ -376,7 +378,8 @@ mod tests {
                 { "role": "assistant", "content": [
                     { "type": "thinking", "thinking": "", "signature": "EqQB" },
                     { "type": "text", "text": "Let me check the weather." },
-                    { "type": "tool_use", "id": "toolu_abc123", "name": "get_weather", "input": { "location": "Paris" } }
+                    { "type": "tool_use", "id": "toolu_abc123", "name": "get_weather", "input": { "location": "Paris" } },
+                    { "type": "tool_use", "id": "toolu_def456", "name": "get_weather", "input": { "location": "Paris" } }
                 ] },
                 { "role": "user", "content": [
                     { "type": "tool_result", "tool_use_id": "toolu_abc123", "content": "72°F and sunny" },
@@ -464,13 +467,51 @@ mod tests {
                     { "type": "tool_use", "id": "toolu_3", "name": "get_weather", "input": { "location": "Paris" } }
                 ] },
                 { "role": "user", "content": [
-                    { "type": "tool_result", "tool_use_id": "toolu_2", "content": "sunny" },
                     { "type": "tool_result", "tool_use_id": "toolu_1", "content": "This call was not run.", "is_error": true },
+                    { "type": "tool_result", "tool_use_id": "toolu_2", "content": "sunny" },
                     { "type": "tool_result", "tool_use_id": "toolu_3", "content": "This call was not run.", "is_error": true },
                     { "type": "text", "text": "Never mind." }
                 ] },
                 { "role": "assistant", "content": [{ "type": "text", "text": "All right." }] },
                 { "role": "user", "content": [{ "type": "text", "text": "Thanks." }] }
+            ])
+        );
+    }
+
+    #[test]
+    fn a_result_that_answers_no_call_of_the_turn_before_is_not_sent() {
+        let request = conversation(vec![
+            Message::user("Weather in Paris?"),
+            assistant(vec![call("toolu_1")]),
+            user(vec![text("Never mind.")]),
+            assistant(vec![text("All right.")]),
+            user(vec![result("toolu_1", "sunny", false)]),
+            assistant(vec![call("toolu_2")]),
+            user(vec![
+                result("toolu_2", "rain", false),
+                result("toolu_2", "rain again", false),
+                result("toolu_9", "stray", false),
+            ]),
+        ]);
+
+        assert_eq!(
+            uncached(&request)["messages"],
+            json!([
+                { "role": "user", "content": [{ "type": "text", "text": "Weather in Paris?" }] },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": { "location": "Paris" } }
+                ] },
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_1", "content": NOT_RUN, "is_error": true },
+                    { "type": "text", "text": "Never mind." }
+                ] },
+                { "role": "assistant", "content": [{ "type": "text", "text": "All right." }] },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "toolu_2", "name": "get_weather", "input": { "location": "Paris" } }
+                ] },
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_2", "content": "rain" }
+                ] }
             ])
         );
     }
