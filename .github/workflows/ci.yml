@@ -21,16 +21,6 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
-  macos:
-    runs-on: macos-latest
-    timeout-minutes: 20
-    # Hosted macOS runners are often not available, and a job that never starts is cancelled.
-    # That says nothing about the code, so it must not fail the run.
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v7
-      - run: cargo check --workspace --all-targets --locked
-
   compositor-headless:
     runs-on: ubuntu-latest
     timeout-minutes: 20

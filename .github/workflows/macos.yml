@@ -1,0 +1,20 @@
+name: macOS
+
+# Kept apart from CI: hosted macOS runners are often not available, and a job that is never
+# picked up is cancelled, which says nothing about the code.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo check --workspace --all-targets --locked
