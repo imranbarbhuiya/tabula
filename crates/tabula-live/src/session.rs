@@ -18,6 +18,8 @@ pub struct Session {
 }
 
 impl Session {
+    /// Waits for room while the provider has not caught up with earlier
+    /// inputs, and fails with [`LiveError::Closed`] once it accepts no more.
     pub async fn send(&self, input: Input) -> Result<(), LiveError> {
         self.inputs.send(input).await.map_err(|_| LiveError::Closed)
     }

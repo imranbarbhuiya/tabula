@@ -27,3 +27,27 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: cargo check --workspace --all-targets --locked
+
+  compositor-headless:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TABULA_HEADLESS: "1"
+      TABULA_HEADLESS_ARTIFACTS: ${{ github.workspace }}/headless-artifacts
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install system libraries, a virtual display and a terminal
+        run: >
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          libxkbcommon-dev libegl1 libgles2 libgl1-mesa-dri
+          libwayland-client0 libwayland-cursor0 libwayland-egl1
+          libxcursor1 libxi6 libxrandr2 libxkbcommon-x11-0 libx11-xcb1
+          xvfb xdotool foot
+      - run: cargo test -p tabula-compositor --test headless --locked -- --test-threads=1
+      - name: Keep the screens and logs of failed tests
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: compositor-headless
+          path: headless-artifacts
+          if-no-files-found: ignore

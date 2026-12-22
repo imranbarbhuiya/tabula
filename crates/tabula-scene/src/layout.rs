@@ -1,8 +1,10 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::scene::Scene;
-use crate::surface::{Content, Placement, SurfaceId};
+use crate::surface::{AppId, Content, Placement, SurfaceId};
 
 /// What a compositor needs to know about a surface's content: its kind, and for a client the
 /// program whose window it shows.
@@ -10,7 +12,7 @@ use crate::surface::{Content, Placement, SurfaceId};
 #[serde(tag = "kind", rename_all = "snake_case", from = "LayoutContentRepr")]
 pub enum LayoutContent {
     Web,
-    Client { app_id: String },
+    Client { app_id: AppId },
 }
 
 // A unit variant of an internally tagged enum accepts stray fields even under
@@ -19,7 +21,7 @@ pub enum LayoutContent {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum LayoutContentRepr {
     Web {},
-    Client { app_id: String },
+    Client { app_id: AppId },
 }
 
 impl From<LayoutContentRepr> for LayoutContent {
@@ -36,7 +38,7 @@ impl From<&Content> for LayoutContent {
         match content {
             Content::Web { .. } => Self::Web,
             Content::Client { app_id } => Self::Client {
-                app_id: app_id.as_str().to_owned(),
+                app_id: app_id.clone(),
             },
         }
     }
@@ -71,8 +73,9 @@ impl Layout {
         surfaces: Vec<LayoutSurface>,
         focus: Option<SurfaceId>,
     ) -> Result<Self, LayoutError> {
-        for (index, surface) in surfaces.iter().enumerate() {
-            if surfaces[..index].iter().any(|below| below.id == surface.id) {
+        let mut seen = HashSet::with_capacity(surfaces.len());
+        for surface in &surfaces {
+            if !seen.insert(&surface.id) {
                 return Err(LayoutError::DuplicateSurface(surface.id.clone()));
             }
         }

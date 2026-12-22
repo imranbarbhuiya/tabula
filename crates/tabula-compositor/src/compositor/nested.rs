@@ -1,25 +1,29 @@
 //! The development backend: one output shown in a window of the host session.
 
-use std::time::Duration;
+use std::{io, time::Duration};
 
 use smithay::{
     backend::{
         SwapBuffersError,
         renderer::{
             damage::{Error as DamageError, OutputDamageTracker},
-            element::surface::WaylandSurfaceRenderElement,
             gles::GlesRenderer,
         },
-        winit::{self, WinitEvent, WinitGraphicsBackend},
+        winit::{self, WinitEvent, WinitEventLoop, WinitGraphicsBackend},
     },
-    desktop::{Space, Window, space::render_output},
-    output::{Mode, Output, PhysicalProperties, Subpixel},
+    desktop::{
+        Space, Window,
+        space::{SpaceRenderElements, space_render_elements},
+    },
+    output::{Mode, Output, OutputNoMode, PhysicalProperties, Subpixel},
     reexports::{
         calloop::{
-            LoopHandle,
+            self, EventSource, LoopHandle, Poll, PostAction, Readiness, Token, TokenFactory,
             timer::{TimeoutAction, Timer},
         },
-        winit::{dpi::LogicalSize, window::Window as HostWindow},
+        winit::{
+            dpi::LogicalSize, platform::pump_events::PumpStatus, window::Window as HostWindow,
+        },
     },
     utils::{Physical, Size, Transform},
 };
@@ -51,6 +55,93 @@ pub struct NestedOutput {
     repaint: Repaint,
 }
 
+enum HostEvent {
+    Window(WinitEvent),
+    /// The host session is gone, or its event loop gave up. Nothing follows.
+    Gone,
+}
+
+/// The host's events, ending with [`HostEvent::Gone`].
+///
+/// Smithay's own event source for the host drops out of the event loop without a word when the
+/// host goes away, which would leave the compositor running with nothing to show it.
+struct HostEvents {
+    host: WinitEventLoop,
+    pending: Vec<HostEvent>,
+    gone: bool,
+    wake: Option<Token>,
+}
+
+impl HostEvents {
+    fn collect(&mut self) {
+        if self.gone {
+            return;
+        }
+        let pending = &mut self.pending;
+        let status = self
+            .host
+            .dispatch_new_events(|event| pending.push(HostEvent::Window(event)));
+        if matches!(status, PumpStatus::Exit(_)) {
+            self.gone = true;
+            self.pending.push(HostEvent::Gone);
+        }
+    }
+}
+
+impl EventSource for HostEvents {
+    type Event = HostEvent;
+    type Metadata = ();
+    type Ret = ();
+    type Error = io::Error;
+
+    const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;
+
+    // The host's connection is also read while rendering, so events can be waiting with
+    // nothing left on the connection to wake the loop for them.
+    fn before_sleep(&mut self) -> calloop::Result<Option<(Readiness, Token)>> {
+        self.collect();
+        Ok(self
+            .wake
+            .filter(|_| !self.pending.is_empty())
+            .map(|token| (Readiness::EMPTY, token)))
+    }
+
+    fn process_events<F>(
+        &mut self,
+        _readiness: Readiness,
+        _token: Token,
+        mut callback: F,
+    ) -> Result<PostAction, Self::Error>
+    where
+        F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+    {
+        self.collect();
+        for event in self.pending.drain(..) {
+            callback(event, &mut ());
+        }
+        Ok(if self.gone {
+            PostAction::Remove
+        } else {
+            PostAction::Continue
+        })
+    }
+
+    fn register(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> calloop::Result<()> {
+        self.wake = Some(factory.token());
+        self.host.register(poll, factory)
+    }
+
+    fn reregister(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> calloop::Result<()> {
+        self.wake = Some(factory.token());
+        self.host.reregister(poll, factory)
+    }
+
+    fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
+        self.wake = None;
+        self.host.unregister(poll)
+    }
+}
+
 /// Opens the host window, advertises it to clients as the only output, and
 /// registers the host's events and the frame clock on the event loop.
 pub fn init(
@@ -60,7 +151,7 @@ pub fn init(
     let attributes = HostWindow::default_attributes()
         .with_title("Tabula")
         .with_inner_size(INITIAL_SIZE);
-    let (backend, host_events) = winit::init_from_attributes::<GlesRenderer>(attributes)?;
+    let (backend, host) = winit::init_from_attributes::<GlesRenderer>(attributes)?;
 
     let output = Output::new(
         "nested".to_owned(),
@@ -72,25 +163,34 @@ pub fn init(
         },
     );
     output.create_global::<State>(&state.display_handle);
-    let initial_mode = mode(backend.window_size());
     // The window's framebuffer has its origin at the bottom left.
-    output.change_current_state(Some(initial_mode), Some(Transform::Flipped180), None, None);
-    output.set_preferred(initial_mode);
+    output.change_current_state(None, Some(Transform::Flipped180), None, None);
+    resize(&output, backend.window_size());
     state.space.map_output(&output, (0, 0));
 
+    let host_events = HostEvents {
+        host,
+        pending: Vec::new(),
+        gone: false,
+        wake: None,
+    };
     handle.insert_source(host_events, |event, _, data| match event {
-        WinitEvent::Resized { size, .. } => {
-            let output = &data.output.output;
-            output.change_current_state(Some(mode(size)), None, None, None);
+        HostEvent::Window(WinitEvent::Resized { size, .. }) => {
+            resize(&data.output.output, size);
             data.state.arrange();
         }
-        WinitEvent::Redraw => data.output.repaint = Repaint::Everything,
-        WinitEvent::Input(event) => data.state.process_input_event(event),
-        WinitEvent::CloseRequested => {
+        HostEvent::Window(WinitEvent::Redraw) => data.output.repaint = Repaint::Everything,
+        HostEvent::Window(WinitEvent::Input(event)) => data.state.process_input_event(event),
+        HostEvent::Window(WinitEvent::CloseRequested) => {
             info!("host window closed, shutting down");
             data.loop_signal.stop();
         }
-        WinitEvent::Focus(_) => {}
+        HostEvent::Window(WinitEvent::Focus(false)) => data.state.release_keys(),
+        HostEvent::Window(WinitEvent::Focus(true)) => {}
+        HostEvent::Gone => {
+            data.failure = Some(Error::HostGone);
+            data.loop_signal.stop();
+        }
     })?;
 
     handle.insert_source(Timer::immediate(), |_, _, data| {
@@ -112,11 +212,24 @@ pub fn init(
     })
 }
 
-fn mode(size: Size<i32, Physical>) -> Mode {
-    Mode {
+/// Makes the mode for a host window of `size` the output's only mode. The output follows the
+/// window, so the size the window has is the one mode there is, current and preferred.
+fn resize(output: &Output, size: Size<i32, Physical>) {
+    let mode = Mode {
         size,
         refresh: REFRESH_MILLIHERTZ,
+    };
+    output.set_preferred(mode);
+    output.change_current_state(Some(mode), None, None, None);
+    for old in output.modes() {
+        if old != mode {
+            output.delete_mode(old);
+        }
     }
+}
+
+fn no_mode(err: OutputNoMode) -> SwapBuffersError {
+    SwapBuffersError::TemporaryFailure(Box::new(err))
 }
 
 impl NestedOutput {
@@ -136,9 +249,9 @@ impl NestedOutput {
             }
         }
 
-        let elapsed = state.start_time.elapsed();
+        let now = state.clock.now();
         for window in state.space.elements() {
-            window.send_frame(&self.output, elapsed, Some(Duration::ZERO), |_, _| {
+            window.send_frame(&self.output, now, Some(Duration::ZERO), |_, _| {
                 Some(self.output.clone())
             });
         }
@@ -150,26 +263,33 @@ impl NestedOutput {
             Repaint::Damage { buffer_age } => buffer_age,
             Repaint::Everything | Repaint::AwaitingHost => 0,
         };
+        // A buffer of unknown age can not be built on: a frame into it is a redraw of the whole
+        // output. Where the host never tells the age, that would be every frame, so such a
+        // frame is only drawn once something changed.
+        let unknown_age = matches!(self.repaint, Repaint::Damage { buffer_age: 0 });
 
         let damage = {
             let (renderer, mut framebuffer) = self.backend.bind()?;
-            render_output::<_, WaylandSurfaceRenderElement<GlesRenderer>, _, _>(
-                &self.output,
-                renderer,
-                &mut framebuffer,
-                1.0,
-                age,
-                [space],
-                &[],
-                &mut self.damage_tracker,
-                BACKGROUND,
-            )
-            .map_err(|err| match err {
-                DamageError::Rendering(err) => SwapBuffersError::from(err),
-                DamageError::OutputNoMode(err) => SwapBuffersError::TemporaryFailure(Box::new(err)),
-            })?
-            .damage
-            .cloned()
+            let elements: Vec<SpaceRenderElements<GlesRenderer, _>> =
+                space_render_elements(renderer, [space], &self.output, 1.0).map_err(no_mode)?;
+
+            if unknown_age {
+                let (changed, _) = self
+                    .damage_tracker
+                    .damage_output(1, &elements)
+                    .map_err(no_mode)?;
+                if changed.is_none() {
+                    return Ok(());
+                }
+            }
+            self.damage_tracker
+                .render_output(renderer, &mut framebuffer, age, &elements, BACKGROUND)
+                .map_err(|err| match err {
+                    DamageError::Rendering(err) => SwapBuffersError::from(err),
+                    DamageError::OutputNoMode(err) => no_mode(err),
+                })?
+                .damage
+                .cloned()
         };
 
         if let Some(damage) = damage {
@@ -182,5 +302,37 @@ impl NestedOutput {
             };
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mode(w: i32, h: i32) -> Mode {
+        Mode {
+            size: (w, h).into(),
+            refresh: REFRESH_MILLIHERTZ,
+        }
+    }
+
+    #[test]
+    fn the_output_has_one_mode_however_often_the_host_window_is_resized() {
+        let output = Output::new(
+            "test".to_owned(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: String::new(),
+                model: String::new(),
+            },
+        );
+
+        for (w, h) in [(1280, 800), (1000, 600), (1280, 800), (640, 480)] {
+            resize(&output, (w, h).into());
+            assert_eq!(output.modes(), [mode(w, h)]);
+            assert_eq!(output.current_mode(), Some(mode(w, h)));
+            assert_eq!(output.preferred_mode(), Some(mode(w, h)));
+        }
     }
 }

@@ -63,7 +63,7 @@ fn layout() -> Layout {
             LayoutSurface {
                 id: id("terminal"),
                 content: LayoutContent::Client {
-                    app_id: "org.example.Terminal".to_owned(),
+                    app_id: AppId::new("org.example.Terminal").unwrap(),
                 },
                 placement: left(),
             },
@@ -242,6 +242,27 @@ fn layout_constructor_validates() {
 }
 
 #[test]
+fn the_first_surface_to_repeat_an_id_is_the_one_reported() {
+    let named = |name: &str| LayoutSurface {
+        id: id(name),
+        content: LayoutContent::Web,
+        placement: Placement::Fullscreen,
+    };
+    let names = ["a", "b", "c", "b", "a", "c"];
+
+    assert_eq!(
+        Layout::new(names.into_iter().map(named).collect(), None),
+        Err(LayoutError::DuplicateSurface(id("b")))
+    );
+
+    let many: Vec<LayoutSurface> = (0..20_000)
+        .map(|index| named(&format!("s{index}")))
+        .collect();
+    let layout = Layout::new(many, Some(id("s19999"))).unwrap();
+    assert_eq!(layout.surfaces().len(), 20_000);
+}
+
+#[test]
 fn a_layout_is_validated_on_deserialisation() {
     let surface = json!({
         "id": "timer",
@@ -284,6 +305,10 @@ fn layout_surfaces_reject_fields_that_do_not_belong() {
         .contains("unknown field")
     );
     assert!(error_of(with_content(json!({"kind": "client"}))).contains("missing field"));
+    assert!(
+        error_of(with_content(json!({"kind": "client", "app_id": ""})))
+            .contains("app id must not be empty")
+    );
     assert!(error_of(with_content(json!({"kind": "image"}))).contains("unknown variant"));
     assert!(
         error_of(json!({

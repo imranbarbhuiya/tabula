@@ -4,13 +4,86 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Interleaved signed 16-bit PCM.
+///
+/// The sample rate and the channel count are greater than zero, and there is
+/// one sample for every channel at each instant, so the number of samples is
+/// a multiple of the channel count. It may be zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "AudioFrameRepr")]
 pub struct AudioFrame {
-    pub sample_rate: u32,
-    pub channels: u16,
-    #[serde(with = "base64_pcm16")]
-    pub samples: Vec<i16>,
+    sample_rate: u32,
+    channels: u16,
+    #[serde(serialize_with = "base64_pcm16::serialize")]
+    samples: Vec<i16>,
+}
+
+impl AudioFrame {
+    pub fn new(
+        sample_rate: u32,
+        channels: u16,
+        samples: Vec<i16>,
+    ) -> Result<Self, AudioFrameError> {
+        if sample_rate == 0 {
+            return Err(AudioFrameError::ZeroSampleRate);
+        }
+        if channels == 0 {
+            return Err(AudioFrameError::ZeroChannels);
+        }
+        if !samples.len().is_multiple_of(usize::from(channels)) {
+            return Err(AudioFrameError::UnevenSamples {
+                samples: samples.len(),
+                channels,
+            });
+        }
+        Ok(Self {
+            sample_rate,
+            channels,
+            samples,
+        })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    pub fn samples(&self) -> &[i16] {
+        &self.samples
+    }
+
+    pub fn into_samples(self) -> Vec<i16> {
+        self.samples
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AudioFrameRepr {
+    sample_rate: u32,
+    channels: u16,
+    #[serde(deserialize_with = "base64_pcm16::deserialize")]
+    samples: Vec<i16>,
+}
+
+impl TryFrom<AudioFrameRepr> for AudioFrame {
+    type Error = AudioFrameError;
+
+    fn try_from(repr: AudioFrameRepr) -> Result<Self, Self::Error> {
+        Self::new(repr.sample_rate, repr.channels, repr.samples)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AudioFrameError {
+    #[error("audio sample rate must be greater than zero")]
+    ZeroSampleRate,
+    #[error("audio channel count must be greater than zero")]
+    ZeroChannels,
+    #[error("{samples} audio samples do not divide evenly between {channels} channels")]
+    UnevenSamples { samples: usize, channels: u16 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,18 +93,137 @@ pub enum PixelFormat {
     Rgba8,
 }
 
+impl PixelFormat {
+    pub const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Rgb8 => 3,
+            Self::Rgba8 => 4,
+        }
+    }
+}
+
+impl fmt::Display for PixelFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Rgb8 => "rgb8",
+            Self::Rgba8 => "rgba8",
+        })
+    }
+}
+
 /// One tightly packed image, rows top to bottom.
+///
+/// The width and the height are greater than zero, and the data holds
+/// exactly `width * height * format.bytes_per_pixel()` bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "VideoFrameRepr")]
 pub struct VideoFrame {
-    pub width: u32,
-    pub height: u32,
-    pub format: PixelFormat,
-    #[serde(with = "base64_bytes")]
-    pub data: Vec<u8>,
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    #[serde(serialize_with = "base64_bytes::serialize")]
+    data: Vec<u8>,
+    timestamp_micros: u64,
+}
+
+impl VideoFrame {
+    pub fn new(
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        data: Vec<u8>,
+        timestamp_micros: u64,
+    ) -> Result<Self, VideoFrameError> {
+        if width == 0 || height == 0 {
+            return Err(VideoFrameError::Empty);
+        }
+        // Three factors below 2^32, 2^32 and 2^3 cannot overflow 128 bits,
+        // and widening a length loses nothing.
+        let expected = u128::from(width) * u128::from(height) * format.bytes_per_pixel() as u128;
+        if data.len() as u128 != expected {
+            return Err(VideoFrameError::DataLength {
+                width,
+                height,
+                format,
+                expected,
+                actual: data.len(),
+            });
+        }
+        Ok(Self {
+            width,
+            height,
+            format,
+            data,
+            timestamp_micros,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
+    }
+
     /// Capture time in microseconds, measured from an origin that is fixed
     /// for the session.
-    pub timestamp_micros: u64,
+    pub fn timestamp_micros(&self) -> u64 {
+        self.timestamp_micros
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VideoFrameRepr {
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    #[serde(deserialize_with = "base64_bytes::deserialize")]
+    data: Vec<u8>,
+    timestamp_micros: u64,
+}
+
+impl TryFrom<VideoFrameRepr> for VideoFrame {
+    type Error = VideoFrameError;
+
+    fn try_from(repr: VideoFrameRepr) -> Result<Self, Self::Error> {
+        Self::new(
+            repr.width,
+            repr.height,
+            repr.format,
+            repr.data,
+            repr.timestamp_micros,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum VideoFrameError {
+    #[error("video frame width and height must be greater than zero")]
+    Empty,
+    /// `expected` is wider than a length because the dimensions alone can
+    /// call for more bytes than memory can address.
+    #[error("a {width}x{height} {format} video frame needs {expected} bytes, got {actual}")]
+    DataLength {
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        expected: u128,
+        actual: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

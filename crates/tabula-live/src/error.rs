@@ -10,7 +10,7 @@ pub enum LiveError {
     #[error("the live session failed")]
     Provider(#[source] Box<dyn Error + Send + Sync>),
 
-    /// The provider is gone, so the input was not delivered.
+    /// The provider accepts no more input, so this one was not delivered.
     #[error("the live session is closed")]
     Closed,
 
@@ -24,4 +24,8 @@ pub enum LiveError {
 
     #[error("script step {step}: expected {expected}, but the input side was closed")]
     ScriptInputClosed { step: usize, expected: Matcher },
+
+    /// An input was accepted that no remaining `expect` step could take.
+    #[error("the script expects no further input, received {received}")]
+    ScriptUnexpectedInput { received: Box<Input> },
 }

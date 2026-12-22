@@ -2,9 +2,9 @@ use std::{ffi::OsStr, path::Path};
 
 use serde_json::json;
 use tabula_compositor::control::{
-    Event, OpenWindow, PROTOCOL_VERSION, Request, WindowId, socket_path,
+    Event, OpenWindow, PROTOCOL_VERSION, REFUSAL, Request, WindowId, socket_path,
 };
-use tabula_scene::{Layout, LayoutContent, LayoutSurface, Placement, Region, SurfaceId};
+use tabula_scene::{AppId, Layout, LayoutContent, LayoutSurface, Placement, Region, SurfaceId};
 
 fn id(name: &str) -> SurfaceId {
     SurfaceId::new(name).unwrap()
@@ -21,7 +21,7 @@ fn layout() -> Layout {
             LayoutSurface {
                 id: id("terminal"),
                 content: LayoutContent::Client {
-                    app_id: "foot".to_owned(),
+                    app_id: AppId::new("foot").unwrap(),
                 },
                 placement: Placement::Region(Region::new(0.5, 0.0, 0.5, 1.0).unwrap()),
             },
@@ -129,6 +129,12 @@ fn error_has_its_pinned_form() {
         },
         r#"{"type":"error","message":"invalid message: expected value at line 1 column 1"}"#,
     );
+    assert_pinned(
+        &Event::Error {
+            message: REFUSAL.to_owned(),
+        },
+        r#"{"type":"error","message":"a controller is already connected"}"#,
+    );
 }
 
 #[test]
@@ -183,21 +189,58 @@ fn a_request_carries_the_layout_rules() {
 }
 
 #[test]
-fn events_reject_unknown_types_and_fields() {
-    assert!(event_error(json!({"type": "window_moved", "window": 1})).contains("unknown variant"));
-    assert!(event_error(json!({"type": "window_opened", "window": 1})).contains("missing field"));
+fn a_request_can_not_name_a_program_by_an_empty_app_id() {
     assert!(
-        event_error(json!({"type": "window_closed", "window": 1, "app_id": "foot", "code": 0}))
-            .contains("unknown field")
+        request_error(json!({
+            "type": "set_layout",
+            "layout": {
+                "surfaces": [{
+                    "id": "terminal",
+                    "content": {"kind": "client", "app_id": ""},
+                    "placement": {"kind": "fullscreen"}
+                }],
+                "focus": null
+            }
+        }))
+        .contains("app id must not be empty")
     );
-    assert!(
-        event_error(json!({
+}
+
+#[test]
+fn events_are_read_past_fields_this_version_does_not_know() {
+    assert_eq!(
+        serde_json::from_value::<Event>(
+            json!({"type": "window_closed", "window": 1, "app_id": "foot", "code": 0})
+        )
+        .unwrap(),
+        Event::WindowClosed {
+            window: WindowId(1),
+            app_id: "foot".to_owned(),
+        }
+    );
+    assert_eq!(
+        serde_json::from_value::<Event>(json!({
             "type": "hello",
-            "protocol": 1,
+            "protocol": 2,
+            "output": {"w": 1280, "h": 800},
             "windows": [{"window": 1, "app_id": "foot", "title": "sh"}]
         }))
-        .contains("unknown field")
+        .unwrap(),
+        Event::Hello {
+            protocol: 2,
+            windows: vec![OpenWindow {
+                window: WindowId(1),
+                app_id: "foot".to_owned(),
+            }],
+        }
     );
+}
+
+#[test]
+fn an_event_still_needs_the_fields_this_version_reads() {
+    assert!(event_error(json!({"type": "window_opened", "window": 1})).contains("missing field"));
+    assert!(event_error(json!({"type": "hello", "windows": []})).contains("missing field"));
+    assert!(event_error(json!({"window": 1, "app_id": "foot"})).contains("missing field `type`"));
 }
 
 #[test]
@@ -218,7 +261,7 @@ fn the_example_layout_file_is_a_layout() {
             vec![LayoutSurface {
                 id: id("terminal"),
                 content: LayoutContent::Client {
-                    app_id: "foot".to_owned(),
+                    app_id: AppId::new("foot").unwrap(),
                 },
                 placement: Placement::Fullscreen,
             }],

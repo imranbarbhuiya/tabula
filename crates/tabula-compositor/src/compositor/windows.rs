@@ -4,7 +4,7 @@ use std::mem;
 
 use smithay::{
     backend::renderer::utils::with_renderer_surface_state,
-    desktop::Window,
+    desktop::{PopupUngrabStrategy, Window},
     input::pointer::MotionEvent,
     reexports::{
         wayland_protocols::xdg::{
@@ -39,7 +39,7 @@ pub struct ClientWindow {
 }
 
 impl ClientWindow {
-    fn is(&self, toplevel: &WlSurface) -> bool {
+    pub fn is(&self, toplevel: &WlSurface) -> bool {
         self.window
             .toplevel()
             .is_some_and(|own| own.wl_surface() == toplevel)
@@ -270,24 +270,58 @@ impl State {
             .focused()
             .and_then(|id| self.windows.iter().find(|entry| entry.id == id))
             .filter(|entry| entry.has_buffer);
-        let window = focused.map(|entry| entry.id.0);
         let target = focused
             .and_then(|entry| entry.window.toplevel())
             .map(|toplevel| toplevel.wl_surface().clone());
 
-        let keyboard = self.keyboard.clone();
-        let moved = target != self.keyboard_target;
-        // A popup holding a grab has the keyboard on the window's behalf; leave it there unless
-        // the plan moved the focus elsewhere.
-        let drifted = !keyboard.is_grabbed() && keyboard.current_focus() != target;
-        if moved || drifted {
-            match window {
-                Some(window) if moved => info!(window, "keyboard focus moved"),
-                None if moved => info!("keyboard focus cleared"),
-                _ => {}
+        if target != self.keyboard_target {
+            match focused {
+                Some(entry) => info!(window = entry.id.0, "keyboard focus moved"),
+                None => info!("keyboard focus cleared"),
             }
-            self.keyboard_target.clone_from(&target);
+            self.keyboard_target = target;
+        }
+        self.settle_keyboard();
+    }
+
+    /// Puts the keyboard back where the plan gave it, if it is anywhere else.
+    ///
+    /// Arranging is not the only thing that moves it: a popup's grab takes it for the popup
+    /// and, when the grab ends, has Smithay hand it to the popup's window, whatever the plan
+    /// says by then. So this runs after every turn of the event loop as well.
+    pub fn settle_keyboard(&mut self) {
+        if let Some(grab) = &self.popup_grab {
+            let for_target = grab.keyboard_grab_start_data().focus == self.keyboard_target;
+            if for_target && !grab.has_ended() {
+                return;
+            }
+            self.end_popup_grab();
+        }
+
+        let keyboard = self.keyboard.clone();
+        if keyboard.current_focus() != self.keyboard_target {
+            let target = self.keyboard_target.clone();
             keyboard.set_focus(self, target, SERIAL_COUNTER.next_serial());
+        }
+    }
+
+    /// Dismisses the popups that hold a grab and takes keyboard and pointer back from them.
+    fn end_popup_grab(&mut self) {
+        let Some(mut grab) = self.popup_grab.take() else {
+            return;
+        };
+        grab.ungrab(PopupUngrabStrategy::All);
+
+        // The keyboard first: the pointer's grab, on its way out, gives the keyboard to the
+        // popup's window if the keyboard is still grabbed.
+        let keyboard = self.keyboard.clone();
+        if keyboard.has_grab(grab.serial()) {
+            keyboard.unset_grab(self);
+        }
+        let pointer = self.pointer.clone();
+        if pointer.has_grab(grab.serial()) {
+            let time = self.now_msec();
+            pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
         }
     }
 
@@ -297,13 +331,14 @@ impl State {
         let pointer = self.pointer.clone();
         let location = pointer.current_location();
         let under = self.surface_under(location);
+        let time = self.now_msec();
         pointer.motion(
             self,
             under,
             &MotionEvent {
                 location,
                 serial: SERIAL_COUNTER.next_serial(),
-                time: self.start_time.elapsed().as_millis() as u32,
+                time,
             },
         );
         pointer.frame(self);
@@ -375,5 +410,134 @@ fn configure(state: &mut ToplevelState, shown: Option<&Shown>) {
         let size = (shown.rect.w, shown.rect.h).into();
         state.size = Some(size);
         state.bounds = Some(size);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tabula_scene::SurfaceId;
+
+    use super::*;
+    use crate::arrange::Rect;
+
+    const TILED: [ToplevelFlag; 4] = [
+        ToplevelFlag::TiledLeft,
+        ToplevelFlag::TiledRight,
+        ToplevelFlag::TiledTop,
+        ToplevelFlag::TiledBottom,
+    ];
+
+    fn shown(rect: Rect, fullscreen: bool, focused: bool) -> Shown {
+        Shown {
+            window: WindowId(1),
+            surface: SurfaceId::new("main").unwrap(),
+            rect,
+            fullscreen,
+            focused,
+        }
+    }
+
+    fn half() -> Rect {
+        Rect {
+            x: 640,
+            y: 0,
+            w: 640,
+            h: 800,
+        }
+    }
+
+    fn whole() -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            w: 1280,
+            h: 800,
+        }
+    }
+
+    fn configured(shown: Option<&Shown>) -> ToplevelState {
+        let mut state = ToplevelState::default();
+        configure(&mut state, shown);
+        state
+    }
+
+    fn tiled_edges(state: &ToplevelState) -> usize {
+        TILED
+            .into_iter()
+            .filter(|edge| state.states.contains(*edge))
+            .count()
+    }
+
+    #[test]
+    fn a_window_in_a_region_is_tiled_at_the_size_of_its_rectangle() {
+        let state = configured(Some(&shown(half(), false, true)));
+
+        assert_eq!(state.size, Some((640, 800).into()));
+        assert_eq!(state.bounds, Some((640, 800).into()));
+        assert_eq!(tiled_edges(&state), 4);
+        assert!(state.states.contains(ToplevelFlag::Activated));
+        assert!(!state.states.contains(ToplevelFlag::Fullscreen));
+        assert!(!state.states.contains(ToplevelFlag::Suspended));
+        assert_eq!(state.decoration_mode, Some(DecorationMode::ServerSide));
+    }
+
+    #[test]
+    fn a_fullscreen_window_is_fullscreen_and_not_tiled() {
+        let state = configured(Some(&shown(whole(), true, true)));
+
+        assert_eq!(state.size, Some((1280, 800).into()));
+        assert_eq!(state.bounds, Some((1280, 800).into()));
+        assert!(state.states.contains(ToplevelFlag::Fullscreen));
+        assert_eq!(tiled_edges(&state), 0);
+    }
+
+    #[test]
+    fn only_a_focused_window_is_activated() {
+        let state = configured(Some(&shown(half(), false, false)));
+
+        assert!(!state.states.contains(ToplevelFlag::Activated));
+        assert!(!state.states.contains(ToplevelFlag::Suspended));
+        assert_eq!(tiled_edges(&state), 4);
+    }
+
+    #[test]
+    fn a_window_that_was_never_shown_is_suspended_and_told_no_size() {
+        let state = configured(None);
+
+        assert!(state.states.contains(ToplevelFlag::Suspended));
+        assert!(!state.states.contains(ToplevelFlag::Activated));
+        assert_eq!(state.size, None);
+        assert_eq!(state.bounds, None);
+        assert_eq!(state.decoration_mode, Some(DecorationMode::ServerSide));
+    }
+
+    #[test]
+    fn a_hidden_window_keeps_its_size_and_shape_but_not_the_focus() {
+        let mut state = configured(Some(&shown(whole(), true, true)));
+        configure(&mut state, None);
+
+        assert!(state.states.contains(ToplevelFlag::Suspended));
+        assert!(!state.states.contains(ToplevelFlag::Activated));
+        assert!(state.states.contains(ToplevelFlag::Fullscreen));
+        assert_eq!(state.size, Some((1280, 800).into()));
+        assert_eq!(state.bounds, Some((1280, 800).into()));
+    }
+
+    #[test]
+    fn a_window_that_returns_takes_the_state_of_its_new_place() {
+        let mut state = configured(Some(&shown(whole(), true, true)));
+        configure(&mut state, None);
+        configure(&mut state, Some(&shown(half(), false, false)));
+
+        assert_eq!(state.size, Some((640, 800).into()));
+        assert_eq!(state.bounds, Some((640, 800).into()));
+        assert_eq!(tiled_edges(&state), 4);
+        for gone in [
+            ToplevelFlag::Suspended,
+            ToplevelFlag::Fullscreen,
+            ToplevelFlag::Activated,
+        ] {
+            assert!(!state.states.contains(gone), "{gone:?}");
+        }
     }
 }

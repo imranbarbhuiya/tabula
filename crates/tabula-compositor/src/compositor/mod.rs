@@ -44,7 +44,11 @@ pub enum Error {
         source: serde_json::Error,
     },
     #[error("failed to set up the event loop")]
-    EventLoop(#[from] calloop::Error),
+    EventLoop(#[source] calloop::Error),
+    #[error("the event loop failed")]
+    Run(#[source] calloop::Error),
+    #[error("failed to act on a client's requests")]
+    ClientDispatch(#[source] io::Error),
     #[error("failed to create the Wayland display")]
     Display(#[from] InitError),
     #[error("failed to watch the Wayland display for requests")]
@@ -66,6 +70,8 @@ pub enum Error {
     },
     #[error("lost the rendering context")]
     ContextLost(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("the host session went away")]
+    HostGone,
 }
 
 impl<S> From<calloop::InsertError<S>> for Error {
@@ -86,7 +92,7 @@ pub(crate) struct LoopData {
     failure: Option<Error>,
 }
 
-/// Runs the compositor until the host window is closed.
+/// Runs the compositor until the host window is closed. Losing the host is an error.
 pub fn run(options: Options) -> Result<(), Error> {
     let Options {
         layout,
@@ -98,7 +104,7 @@ pub fn run(options: Options) -> Result<(), Error> {
         None => Layout::default(),
     };
 
-    let mut event_loop: EventLoop<LoopData> = EventLoop::try_new()?;
+    let mut event_loop: EventLoop<LoopData> = EventLoop::try_new().map_err(Error::EventLoop)?;
     let handle = event_loop.handle();
 
     let mut display = Display::new()?;
@@ -122,14 +128,17 @@ pub fn run(options: Options) -> Result<(), Error> {
         loop_signal: event_loop.get_signal(),
         failure: None,
     };
-    event_loop.run(None, &mut data, |data| {
-        data.state.space.refresh();
-        data.state.popups.cleanup();
-        data.state.control.flush();
-        if let Err(err) = data.display.flush_clients() {
-            warn!("failed to flush events to clients: {err}");
-        }
-    })?;
+    event_loop
+        .run(None, &mut data, |data| {
+            data.state.space.refresh();
+            data.state.popups.cleanup();
+            data.state.settle_keyboard();
+            data.state.control.flush();
+            if let Err(err) = data.display.flush_clients() {
+                warn!("failed to flush events to clients: {err}");
+            }
+        })
+        .map_err(Error::Run)?;
 
     data.failure.map_or(Ok(()), Err)
 }
@@ -169,8 +178,14 @@ fn listen(
     handle.insert_source(
         Generic::new(display_fd, Interest::READ, Mode::Level),
         |_, _, data| {
-            data.display.dispatch_clients(&mut data.state)?;
-            Ok(PostAction::Continue)
+            Ok(match data.display.dispatch_clients(&mut data.state) {
+                Ok(_) => PostAction::Continue,
+                Err(err) => {
+                    data.failure = Some(Error::ClientDispatch(err));
+                    data.loop_signal.stop();
+                    PostAction::Remove
+                }
+            })
         },
     )?;
     Ok(())

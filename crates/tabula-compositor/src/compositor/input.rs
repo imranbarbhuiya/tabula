@@ -1,6 +1,6 @@
 use smithay::{
     backend::input::{
-        AbsolutePositionEvent, Axis, AxisSource, Event, InputBackend, InputEvent, KeyboardKeyEvent,
+        AbsolutePositionEvent, Axis, Event, InputBackend, InputEvent, KeyState, KeyboardKeyEvent,
         PointerAxisEvent, PointerButtonEvent,
     },
     input::{
@@ -21,6 +21,13 @@ impl State {
         match event {
             InputEvent::Keyboard { event } => {
                 let keyboard = self.keyboard.clone();
+                // A key that was held when the host window lost focus has been released for
+                // the clients already. The host may still report the real release later.
+                if event.state() == KeyState::Released
+                    && !keyboard.pressed_keys().contains(&event.key_code())
+                {
+                    return;
+                }
                 keyboard.input::<(), _>(
                     self,
                     event.key_code(),
@@ -66,23 +73,18 @@ impl State {
                 pointer.frame(self);
             }
             InputEvent::PointerAxis { event } => {
-                let source = event.source();
-                let mut frame = AxisFrame::new(event.time_msec()).source(source);
+                let mut frame = AxisFrame::new(event.time_msec()).source(event.source());
 
                 for axis in [Axis::Horizontal, Axis::Vertical] {
                     let steps = event.amount_v120(axis);
                     let amount = event
                         .amount(axis)
                         .or(steps.map(|steps| steps * WHEEL_STEP / V120_PER_STEP));
-                    match amount {
-                        Some(0.0) if source == AxisSource::Finger => frame = frame.stop(axis),
-                        Some(amount) if amount != 0.0 => {
-                            frame = frame.value(axis, amount);
-                            if let Some(steps) = steps {
-                                frame = frame.v120(axis, steps as i32);
-                            }
+                    if let Some(amount) = amount.filter(|amount| *amount != 0.0) {
+                        frame = frame.value(axis, amount);
+                        if let Some(steps) = steps {
+                            frame = frame.v120(axis, steps as i32);
                         }
-                        _ => {}
                     }
                 }
 
@@ -91,6 +93,24 @@ impl State {
                 pointer.frame(self);
             }
             _ => {}
+        }
+    }
+
+    /// Releases every key that is down. The host stops reporting keys once its window loses
+    /// focus, so without this a key held at that moment would stay down for the clients: a
+    /// letter would repeat and a modifier would stick.
+    pub fn release_keys(&mut self) {
+        let keyboard = self.keyboard.clone();
+        let time = self.now_msec();
+        for key in keyboard.pressed_keys() {
+            keyboard.input::<(), _>(
+                self,
+                key,
+                KeyState::Released,
+                SERIAL_COUNTER.next_serial(),
+                time,
+                |_, _, _| FilterResult::Forward,
+            );
         }
     }
 }

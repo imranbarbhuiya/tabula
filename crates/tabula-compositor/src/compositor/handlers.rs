@@ -4,7 +4,7 @@ use smithay::{
     delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{
         PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy,
-        find_popup_root_surface,
+        find_popup_root_surface, get_popup_toplevel_coords,
     },
     input::{Seat, SeatHandler, SeatState, pointer::Focus},
     reexports::{
@@ -16,7 +16,7 @@ use smithay::{
             },
         },
     },
-    utils::Serial,
+    utils::{Logical, Rectangle, Serial},
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -84,6 +84,31 @@ impl State {
             warn!("failed to configure a popup: {err}");
         }
     }
+
+    /// Where the popup goes, relative to its parent: where its positioner puts it once it is
+    /// kept inside the rectangle the layout gives the popup's window.
+    ///
+    /// The layout alone hands out the screen, and that rectangle is all of it the program has.
+    /// A popup also stacks with its window, so outside the rectangle it could lie under a
+    /// surface stacked higher, cut off where its program can not know.
+    fn popup_geometry(
+        &self,
+        popup: &PopupSurface,
+        positioner: PositionerState,
+    ) -> Rectangle<i32, Logical> {
+        let kind = PopupKind::Xdg(popup.clone());
+        let placed = find_popup_root_surface(&kind)
+            .ok()
+            .and_then(|root| self.windows.iter().find(|entry| entry.is(&root)))
+            .and_then(|entry| self.plan.get(entry.id));
+        let Some(placed) = placed else {
+            return positioner.get_geometry();
+        };
+
+        let mut allowed = Rectangle::from_size((placed.rect.w, placed.rect.h).into());
+        allowed.loc -= get_popup_toplevel_coords(&kind);
+        positioner.get_unconstrained_geometry(allowed)
+    }
 }
 
 /// Answers a request the scene overrules by telling the client its state again, unchanged.
@@ -137,7 +162,9 @@ impl XdgShellHandler for State {
         restate(&surface);
     }
 
-    fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        let geometry = self.popup_geometry(&surface, positioner);
+        surface.with_pending_state(|state| state.geometry = geometry);
         if let Err(err) = self.popups.track_popup(PopupKind::Xdg(surface)) {
             warn!("failed to track a popup: {err}");
         }
@@ -149,8 +176,9 @@ impl XdgShellHandler for State {
         positioner: PositionerState,
         token: u32,
     ) {
+        let geometry = self.popup_geometry(&surface, positioner);
         surface.with_pending_state(|state| {
-            state.geometry = positioner.get_geometry();
+            state.geometry = geometry;
             state.positioner = positioner;
         });
         surface.send_repositioned(token);
@@ -160,10 +188,17 @@ impl XdgShellHandler for State {
         let Some(seat) = Seat::<Self>::from_resource(&seat) else {
             return;
         };
-        let popup = PopupKind::Xdg(surface);
+        let popup = PopupKind::Xdg(surface.clone());
         let Ok(root) = find_popup_root_surface(&popup) else {
             return;
         };
+        // A grab takes the keyboard, and gives it to the popup's window when it ends. Only the
+        // window the layout focuses may have it, so any other window's grab is denied, which
+        // the protocol has the compositor do by dismissing the popup.
+        if self.keyboard_target.as_ref() != Some(&root) {
+            surface.send_popup_done();
+            return;
+        }
         let Ok(mut grab) = self.popups.grab_popup(root, popup, &seat, serial) else {
             return;
         };
@@ -183,6 +218,7 @@ impl XdgShellHandler for State {
         keyboard.set_focus(self, grab.current_grab(), serial);
         keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
         pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+        self.popup_grab = Some(grab);
     }
 }
 
@@ -191,7 +227,14 @@ impl XdgDecorationHandler for State {
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(DecorationMode::ServerSide);
         });
-        restate(&toplevel);
+        if toplevel.is_initial_configure_sent() {
+            // Smithay tells a decoration object its mode with the toplevel's first configure
+            // or when the mode changes. This object came after that configure, and the mode is
+            // what it has been all along, so it would never be told. A configure sent as if it
+            // were the first carries the mode again.
+            toplevel.reset_initial_configure_sent();
+            toplevel.send_configure();
+        }
     }
 
     fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecorationMode) {

@@ -1,14 +1,12 @@
-use std::time::Instant;
-
 use smithay::{
-    desktop::{PopupManager, Space, Window, WindowSurfaceType},
+    desktop::{PopupGrab, PopupManager, Space, Window, WindowSurfaceType},
     input::{SeatState, keyboard, keyboard::KeyboardHandle, pointer::PointerHandle},
     reexports::wayland_server::{
         DisplayHandle,
         backend::{ClientData, ClientId, DisconnectReason},
         protocol::wl_surface::WlSurface,
     },
-    utils::{Logical, Point},
+    utils::{Clock, Logical, Monotonic, Point},
     wayland::{
         compositor::{CompositorClientState, CompositorState},
         selection::data_device::DataDeviceState,
@@ -29,7 +27,9 @@ const KEY_REPEAT_DELAY_MS: i32 = 200;
 const KEY_REPEAT_RATE_HZ: i32 = 25;
 
 pub struct State {
-    pub start_time: Instant,
+    /// The clock the host's input events are stamped with. Whatever the compositor sends
+    /// clients a time for on its own account reads it too, so they see one timeline.
+    pub clock: Clock<Monotonic>,
     pub display_handle: DisplayHandle,
 
     /// The windows on screen, where the plan puts them.
@@ -38,6 +38,8 @@ pub struct State {
     pub windows: Vec<ClientWindow>,
     pub windows_opened: u64,
     pub popups: PopupManager,
+    /// The grab a popup of the keyboard's window holds on keyboard and pointer, if one does.
+    pub popup_grab: Option<PopupGrab<Self>>,
 
     pub layout: Layout,
     pub arranger: Arranger,
@@ -46,7 +48,8 @@ pub struct State {
     pub control: Server,
 
     pub keyboard: KeyboardHandle<Self>,
-    /// The surface the plan last gave the keyboard to.
+    /// The toplevel the plan last gave the keyboard to. The keyboard is on it or, while one
+    /// of its popups holds a grab, on that popup.
     pub keyboard_target: Option<WlSurface>,
     pub pointer: PointerHandle<Self>,
 
@@ -76,11 +79,12 @@ impl State {
         XdgDecorationState::new::<Self>(&display_handle);
 
         Ok(Self {
-            start_time: Instant::now(),
+            clock: Clock::new(),
             space: Space::default(),
             windows: Vec::new(),
             windows_opened: 0,
             popups: PopupManager::default(),
+            popup_grab: None,
             layout,
             arranger: Arranger::default(),
             plan: Plan::default(),
@@ -95,6 +99,11 @@ impl State {
             data_device_state: DataDeviceState::new::<Self>(&display_handle),
             display_handle,
         })
+    }
+
+    /// The time now as input events carry it.
+    pub fn now_msec(&self) -> u32 {
+        self.clock.now().as_millis()
     }
 
     /// The surface under `position` and that surface's origin, both in

@@ -8,7 +8,18 @@
 //!
 //! The socket is at `$XDG_RUNTIME_DIR/tabula-compositor-<wayland socket name>.sock`, next to
 //! the Wayland socket it belongs to ([`socket_path`]), unless the compositor was started with
-//! `--control-socket <path>`. Only the user who runs the compositor can connect.
+//! `--control-socket <path>`. Next to it is `<socket>.lock`, which the compositor keeps locked
+//! while it listens; that lock, not an answer on the socket, is how a starting compositor
+//! tells a live socket from one left behind.
+//!
+//! # Who may connect
+//!
+//! The socket is only ever reachable by the user who runs the compositor, and that is the
+//! whole check: any process of that user can connect, which includes every program the
+//! compositor shows. What keeps such a program from taking the screen over is that there is
+//! one controller and its place is taken (see below), not that it could not ask. Handing the
+//! controller a connected socket it inherits, so that nothing is left to connect to, is work
+//! for the system daemon that will start both.
 //!
 //! # Messages
 //!
@@ -39,13 +50,32 @@
 //!   with the same `window` number. A window without an app id is never reported and never
 //!   shown. `window` numbers are not reused while the compositor runs.
 //! - `error` answers a line that could not be acted on: too long, not JSON, or not a known
-//!   request. The connection stays open and later lines are handled as usual.
+//!   request. The connection stays open and later lines are handled as usual. It is also the
+//!   one line a connection gets when it is turned away.
+//!
+//! The compositor rejects a request it does not know, or one with a field it does not know.
+//! A controller is asked for the opposite: [`Events`] ignores fields it does not know in an
+//! event and skips events of a type it does not know, so the compositor can add either
+//! without breaking the controllers that exist. `protocol` in `hello` is for the changes that
+//! are not additions.
+//!
+//! The compositor reads at most [`MAX_READ_BYTES`] from the controller each time it turns to
+//! it, and of the layouts in what it read it arranges by the last.
 //!
 //! # One controller
 //!
-//! The compositor obeys one controller at a time, the one that connected last. When another
-//! connects, the earlier connection is sent an `error` saying it was replaced and is then
-//! closed, so a restarted controller takes over from a stuck one without help.
+//! The compositor obeys one controller: the first to connect, for as long as it stays. A
+//! connection made while there is a controller is sent
+//!
+//! ```json
+//! {"type":"error","message":"a controller is already connected"}
+//! ```
+//!
+//! and closed, and the controller is not disturbed. The place frees when the controller
+//! closes its connection, when the connection fails, or when the controller leaves more than
+//! a megabyte of events unread. A connection that was turned away may try again. A controller
+//! that hangs with its connection open keeps the place until its process ends; ending it is
+//! up to whoever started it.
 
 mod client;
 mod framing;
@@ -59,7 +89,7 @@ use std::{
 
 pub use client::{Events, Requests, connect};
 pub use message::{Event, OpenWindow, PROTOCOL_VERSION, Request, WindowId};
-pub use server::{Accepted, ConnectionId, Incoming, Server};
+pub use server::{Accepted, Arrival, ConnectionId, Incoming, MAX_READ_BYTES, REFUSAL, Server};
 
 /// The longest line the compositor accepts, not counting the newline.
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;

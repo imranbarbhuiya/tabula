@@ -2,15 +2,18 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::{Event, Input, LiveError, Provider, Session, SessionConfig};
 
-const CHANNEL_CAPACITY: usize = 64;
+/// How many sent inputs may wait for the script to reach their steps.
+const INPUT_CAPACITY: usize = 64;
 
-/// Steps play strictly in order: every input the consumer sends must satisfy
-/// the next `expect` step. The session closes cleanly after the last step.
+/// Steps play strictly in order, and inputs are held against the `expect`
+/// steps in the order they were sent. [`ScriptedProvider`] says what happens
+/// to an input that no step expects.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Script {
@@ -105,6 +108,38 @@ impl fmt::Display for Matcher {
 
 /// Plays a [`Script`] with no network and no clock. Each connection gets its
 /// own run of the script from the first step.
+///
+/// The events of a session depend only on the script and on the inputs the
+/// session accepted, never on timing:
+///
+/// - Accepted inputs are checked in the order they were sent, one for each
+///   `expect` step. An input may be sent before the script reaches its step,
+///   and then waits for it.
+/// - The first input that does not match its step ends the session with
+///   [`LiveError::ScriptMismatch`].
+/// - An accepted input that no remaining `expect` step can take ends the
+///   session with [`LiveError::ScriptUnexpectedInput`], after every remaining
+///   event has been emitted.
+/// - Otherwise the stream ends cleanly after the last step.
+///
+/// An input is accepted when sending it succeeds and refused when sending it
+/// fails with [`LiveError::Closed`]. No accepted input goes unchecked, so an
+/// input the script does not expect is either refused or fails the session,
+/// and never passes silently. A session that has not failed accepts input
+/// until the script has played to its end and the consumer has received
+/// every event, so when the input was sent decides which:
+///
+/// - Sent before the consumer has received the last event of the script, it
+///   is always accepted.
+/// - Sent after the consumer has seen the stream end, it is always refused.
+/// - Sent in between, it is one or the other, depending on scheduling. The
+///   script cannot tell a consumer that is about to send from one that is
+///   done, so ending a script with an `emit` step is what keeps an input
+///   from being refused before that event is read.
+///
+/// Events never wait for the consumer to read them, so one task may send
+/// every input before it reads any event. Nothing times out: a consumer that
+/// awaits an event while the script awaits an input waits forever.
 #[derive(Debug, Clone)]
 pub struct ScriptedProvider {
     script: Script,
@@ -118,16 +153,28 @@ impl ScriptedProvider {
 
 impl Provider for ScriptedProvider {
     /// The script is the whole behaviour, so `config` is not consulted.
+    ///
+    /// The session is played by a task on the tokio runtime that polls this
+    /// future. Polled outside a runtime, it fails with
+    /// [`LiveError::Connect`].
     async fn connect(&self, _config: SessionConfig) -> Result<Session, LiveError> {
-        let (session, _task) = spawn(self.script.clone());
+        let runtime = Handle::try_current().map_err(|error| LiveError::Connect(Box::new(error)))?;
+        let (session, _task) = spawn(self.script.clone(), &runtime);
         Ok(session)
     }
 }
 
-fn spawn(script: Script) -> (Session, JoinHandle<()>) {
-    let (inputs, received) = mpsc::channel(CHANNEL_CAPACITY);
-    let (emitted, events) = mpsc::channel(CHANNEL_CAPACITY);
-    let task = tokio::spawn(play(script, received, emitted));
+fn spawn(script: Script, runtime: &Handle) -> (Session, JoinHandle<()>) {
+    let (inputs, received) = mpsc::channel(INPUT_CAPACITY);
+    // Room for every event the script holds and the error that may end it,
+    // so emitting never waits for the consumer to read.
+    let emits = script
+        .steps
+        .iter()
+        .filter(|step| matches!(step, Step::Emit(_)))
+        .count();
+    let (emitted, events) = mpsc::channel(emits + 1);
+    let task = runtime.spawn(play(script, received, emitted));
     (Session { inputs, events }, task)
 }
 
@@ -166,8 +213,29 @@ async fn play(
             }
         }
     }
-    // Same ordering as above, for the clean end.
+    let surplus = tokio::select! {
+        biased;
+        received = inputs.recv() => received,
+        // Every permit is free only once the consumer has received every
+        // event, and until then an input is still accepted and reported.
+        delivered = events.reserve_many(events.max_capacity()) => {
+            if delivered.is_err() {
+                return;
+            }
+            // Closing before the last look leaves no moment at which a send
+            // succeeds unseen: one that got in first is still received here.
+            inputs.close();
+            inputs.recv().await
+        }
+    };
+    // Same ordering as for the errors above.
     drop(inputs);
+    if let Some(input) = surplus {
+        let error = LiveError::ScriptUnexpectedInput {
+            received: Box::new(input),
+        };
+        let _ = events.send(Err(error)).await;
+    }
 }
 
 #[cfg(test)]
@@ -178,9 +246,12 @@ mod tests {
 
     #[tokio::test]
     async fn task_ends_when_the_session_is_dropped_while_input_is_expected() {
-        let (session, task) = spawn(Script {
-            steps: vec![Step::Expect(Matcher::Audio)],
-        });
+        let (session, task) = spawn(
+            Script {
+                steps: vec![Step::Expect(Matcher::Audio)],
+            },
+            &Handle::current(),
+        );
 
         drop(session);
 
@@ -189,9 +260,12 @@ mod tests {
 
     #[tokio::test]
     async fn task_ends_when_only_the_event_side_is_dropped() {
-        let (session, task) = spawn(Script {
-            steps: vec![Step::Expect(Matcher::Audio)],
-        });
+        let (session, task) = spawn(
+            Script {
+                steps: vec![Step::Expect(Matcher::Audio)],
+            },
+            &Handle::current(),
+        );
         let Session { inputs, events } = session;
 
         drop(events);
@@ -201,11 +275,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_ends_when_the_session_is_dropped_while_events_are_backed_up() {
-        let steps = vec![Step::Emit(Event::SpeechStarted); CHANNEL_CAPACITY * 2];
-        let (mut session, task) = spawn(Script { steps });
-        // One received event proves the task is running; it cannot finish
-        // because the rest do not fit in the channel.
+    async fn task_ends_when_the_session_is_dropped_before_its_events_are_received() {
+        let steps = vec![Step::Emit(Event::SpeechStarted); 2];
+        let (mut session, task) = spawn(Script { steps }, &Handle::current());
+        // One received event proves the task is running; it has not finished
+        // because the consumer has not received the other.
         assert!(matches!(
             session.next_event().await,
             Some(Ok(Event::SpeechStarted))

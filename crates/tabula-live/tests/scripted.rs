@@ -1,8 +1,12 @@
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
 use serde_json::json;
 use tabula_live::{
     AudioFrame, Event, Input, LiveError, Matcher, PixelFormat, Provider, Script, ScriptedProvider,
     Session, SessionConfig, Speaker, Step, VideoFrame,
 };
+use tokio::runtime::TryCurrentError;
 
 async fn connect(steps: Vec<Step>) -> Session {
     ScriptedProvider::new(Script { steps })
@@ -29,6 +33,20 @@ async fn next(session: &mut Session) -> Event {
         .await
         .expect("the session should still be open")
         .expect("the session should not have failed")
+}
+
+/// Lets the provider run for as long as it has anything to do.
+async fn settle() {
+    for _ in 0..1_000 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn unexpected(result: Option<Result<Event, LiveError>>) -> Input {
+    match result {
+        Some(Err(LiveError::ScriptUnexpectedInput { received })) => *received,
+        other => panic!("expected an unexpected-input failure, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -119,21 +137,15 @@ async fn media_and_interrupt_inputs_match_their_steps() {
     .await;
 
     session
-        .send(Input::Audio(AudioFrame {
-            sample_rate: 16_000,
-            channels: 1,
-            samples: vec![0; 320],
-        }))
+        .send(Input::Audio(
+            AudioFrame::new(16_000, 1, vec![0; 320]).unwrap(),
+        ))
         .await
         .unwrap();
     session
-        .send(Input::Video(VideoFrame {
-            width: 1,
-            height: 1,
-            format: PixelFormat::Rgba8,
-            data: vec![0, 0, 0, 255],
-            timestamp_micros: 0,
-        }))
+        .send(Input::Video(
+            VideoFrame::new(1, 1, PixelFormat::Rgba8, vec![0, 0, 0, 255], 0).unwrap(),
+        ))
         .await
         .unwrap();
     assert_eq!(next(&mut session).await, Event::SpeechStarted);
@@ -271,4 +283,187 @@ async fn each_connection_plays_the_script_from_the_start() {
         assert_eq!(next(&mut session).await, model_says("Hello."));
         assert!(session.next_event().await.is_none());
     }
+}
+
+#[tokio::test]
+async fn an_input_after_the_last_expected_one_fails_the_session_and_is_named() {
+    let mut session = connect(vec![Step::Expect(Matcher::Text("a".to_owned()))]).await;
+
+    session.send(text("a")).await.unwrap();
+    session.send(text("b")).await.unwrap();
+
+    let error = session
+        .next_event()
+        .await
+        .expect("an unexpected input must not close the session silently")
+        .expect_err("an unexpected input must fail the session");
+    assert_eq!(
+        error.to_string(),
+        r#"the script expects no further input, received text "b""#
+    );
+    let LiveError::ScriptUnexpectedInput { received } = error else {
+        panic!("expected an unexpected-input failure, got {error:?}");
+    };
+    assert_eq!(*received, text("b"));
+    assert!(session.next_event().await.is_none());
+    assert!(matches!(
+        session.send(text("c")).await,
+        Err(LiveError::Closed)
+    ));
+}
+
+#[tokio::test]
+async fn an_input_to_a_script_that_only_emits_is_reported_after_its_events() {
+    let mut session = connect(vec![
+        Step::Emit(model_says("one")),
+        Step::Emit(model_says("two")),
+    ])
+    .await;
+
+    session.send(Input::Interrupt).await.unwrap();
+
+    assert_eq!(next(&mut session).await, model_says("one"));
+    assert_eq!(next(&mut session).await, model_says("two"));
+    assert_eq!(unexpected(session.next_event().await), Input::Interrupt);
+    assert!(session.next_event().await.is_none());
+}
+
+#[tokio::test]
+async fn an_input_sent_before_the_last_event_is_received_is_accepted_however_late() {
+    let mut session = connect(vec![
+        Step::Expect(Matcher::Text("a".to_owned())),
+        Step::Emit(model_says("one")),
+        Step::Emit(model_says("two")),
+    ])
+    .await;
+    session.send(text("a")).await.unwrap();
+    assert_eq!(next(&mut session).await, model_says("one"));
+    settle().await;
+
+    session
+        .send(text("a"))
+        .await
+        .expect("input is accepted until the last event has been received");
+
+    assert_eq!(next(&mut session).await, model_says("two"));
+    assert_eq!(unexpected(session.next_event().await), text("a"));
+    assert!(session.next_event().await.is_none());
+}
+
+#[tokio::test]
+async fn an_input_sent_after_the_stream_ended_is_refused() {
+    let mut session = connect(vec![
+        Step::Expect(Matcher::Text("a".to_owned())),
+        Step::Emit(model_says("one")),
+    ])
+    .await;
+    session.send(text("a")).await.unwrap();
+    assert_eq!(next(&mut session).await, model_says("one"));
+    assert!(session.next_event().await.is_none());
+
+    assert!(matches!(
+        session.send(text("a")).await,
+        Err(LiveError::Closed)
+    ));
+}
+
+#[tokio::test]
+async fn an_input_sent_once_the_script_may_have_ended_is_refused_or_reported() {
+    let mut session = connect(vec![Step::Expect(Matcher::Text("a".to_owned()))]).await;
+    session.send(text("a")).await.unwrap();
+    settle().await;
+
+    let sent = session.send(text("b")).await;
+    let ended = session.next_event().await;
+
+    match sent {
+        Ok(()) => assert_eq!(unexpected(ended), text("b")),
+        Err(LiveError::Closed) => assert!(ended.is_none(), "got {ended:?}"),
+        Err(error) => panic!("sending fails only with `Closed`, got {error:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_input_accepted_while_the_session_closes_is_still_reported() {
+    let Session { inputs, mut events } = connect(vec![
+        Step::Expect(Matcher::Text("a".to_owned())),
+        Step::Emit(model_says("one")),
+    ])
+    .await;
+    inputs.send(text("a")).await.unwrap();
+    // A reserved slot is a send that has been accepted but not yet completed.
+    let slot = inputs.reserve().await.unwrap();
+    assert!(matches!(events.recv().await, Some(Ok(event)) if event == model_says("one")));
+    settle().await;
+    assert!(inputs.is_closed());
+
+    slot.send(text("b"));
+
+    assert_eq!(unexpected(events.recv().await), text("b"));
+    assert!(events.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn an_input_sent_ahead_of_an_emit_step_satisfies_the_next_expect() {
+    let mut session = connect(vec![
+        Step::Emit(model_says("one")),
+        Step::Expect(Matcher::Text("a".to_owned())),
+        Step::Emit(model_says("two")),
+    ])
+    .await;
+
+    session.send(text("a")).await.unwrap();
+
+    assert_eq!(next(&mut session).await, model_says("one"));
+    assert_eq!(next(&mut session).await, model_says("two"));
+    assert!(session.next_event().await.is_none());
+}
+
+#[tokio::test]
+async fn one_task_can_send_every_input_before_it_reads_any_event() {
+    // More than the provider holds of either, so each side would wait for the
+    // other if unread events could stall the script.
+    const ROUNDS: usize = 200;
+    let emits = (0..ROUNDS).map(|round| Step::Emit(model_says(&format!("reply {round}"))));
+    let expects = (0..ROUNDS).map(|round| Step::Expect(Matcher::Text(format!("line {round}"))));
+    let mut session = connect(emits.chain(expects).collect()).await;
+
+    let consumer = tokio::spawn(async move {
+        for round in 0..ROUNDS {
+            session.send(text(&format!("line {round}"))).await.unwrap();
+        }
+        let mut replies = Vec::new();
+        while let Some(event) = session.next_event().await {
+            replies.push(event.expect("the session should not have failed"));
+        }
+        replies
+    });
+    settle().await;
+
+    assert!(
+        consumer.is_finished(),
+        "sending and the script are waiting for each other"
+    );
+    let expected: Vec<Event> = (0..ROUNDS)
+        .map(|round| model_says(&format!("reply {round}")))
+        .collect();
+    assert_eq!(consumer.await.unwrap(), expected);
+}
+
+#[test]
+fn connecting_outside_a_runtime_is_a_connect_error() {
+    let provider = ScriptedProvider::new(Script::default());
+    let mut connecting = pin!(provider.connect(SessionConfig::default()));
+
+    let polled = connecting
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+
+    let Poll::Ready(Err(LiveError::Connect(source))) = polled else {
+        panic!("expected a connect error, got {polled:?}");
+    };
+    let missing_runtime = source
+        .downcast_ref::<TryCurrentError>()
+        .expect("the source should say that no runtime was found");
+    assert!(missing_runtime.is_missing_context());
 }

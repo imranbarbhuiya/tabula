@@ -1,16 +1,19 @@
 use std::{
-    fs,
+    ffi::OsString,
+    fs::{self, DirBuilder, File, OpenOptions, TryLockError},
     io::{self, Read, Write},
     net::Shutdown,
     os::{
         fd::OwnedFd,
         unix::{
-            fs::{FileTypeExt, PermissionsExt},
+            fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
             net::{UnixListener, UnixStream},
         },
     },
     path::{Path, PathBuf},
 };
+
+use tabula_scene::Layout;
 
 use super::{
     MAX_LINE_BYTES,
@@ -20,6 +23,12 @@ use super::{
 
 /// How much unread output a controller may leave before it is taken to be stuck and dropped.
 const MAX_UNSENT_BYTES: usize = 1024 * 1024;
+
+/// How much one [`Server::read`] takes from the connection.
+pub const MAX_READ_BYTES: usize = 64 * 1024;
+
+/// What a connection is told when the compositor already has a controller.
+pub const REFUSAL: &str = "a controller is already connected";
 
 /// The compositor's end of the control channel.
 ///
@@ -31,6 +40,8 @@ pub struct Server {
     path: PathBuf,
     controller: Option<Controller>,
     connections: u64,
+    /// Held for as long as the socket is this server's.
+    _lock: File,
 }
 
 struct Controller {
@@ -43,6 +54,15 @@ struct Controller {
 /// Tells one connection from the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectionId(u64);
+
+/// What became of a connection [`Server::accept`] took.
+#[derive(Debug)]
+pub enum Arrival {
+    /// It is the controller now and has been greeted.
+    Controller(Accepted),
+    /// There is a controller already; it was told so and closed.
+    Refused,
+}
 
 /// A controller that has just connected and been greeted.
 #[derive(Debug)]
@@ -61,23 +81,38 @@ pub struct Incoming {
     pub closed: bool,
 }
 
+impl Incoming {
+    /// The layout these requests leave in force, if they set one. Every layout replaces the one
+    /// before it, so only the last is worth arranging by.
+    pub fn into_layout(self) -> Option<Layout> {
+        self.requests
+            .into_iter()
+            .map(|Request::SetLayout { layout }| layout)
+            .next_back()
+    }
+}
+
 impl Server {
     /// Listens at `path`, taking the place of a socket left behind by a compositor that is gone.
-    /// Fails if something still answers there, or if the file there is not a socket.
+    /// Fails if another server is listening there, or if the file there is not a socket.
+    ///
+    /// Which of the two it is is told from a lock on `<path>.lock`, held for as long as the
+    /// server lives, and never by connecting: the server that is there would take the
+    /// connection for a controller. Six bytes must be left of the length a socket path may
+    /// have.
     pub fn bind(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
-        let listener = match UnixListener::bind(&path) {
-            Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
-                let is_socket = fs::symlink_metadata(&path)?.file_type().is_socket();
-                if !is_socket || UnixStream::connect(&path).is_ok() {
-                    return Err(err);
-                }
-                fs::remove_file(&path)?;
-                UnixListener::bind(&path)?
+        let lock = lock(&path)?;
+
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if !metadata.file_type().is_socket() => {
+                return Err(in_use(&path, "is not a socket"));
             }
-            other => other?,
-        };
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let listener = bind_private(&path)?;
         listener.set_nonblocking(true)?;
 
         Ok(Self {
@@ -85,6 +120,7 @@ impl Server {
             path,
             controller: None,
             connections: 0,
+            _lock: lock,
         })
     }
 
@@ -97,28 +133,25 @@ impl Server {
         Ok(self.listener.try_clone()?.into())
     }
 
-    pub fn has_controller(&self) -> bool {
-        self.controller.is_some()
-    }
-
-    /// Takes the next waiting connection, if there is one, and makes it the controller: the
-    /// previous controller is told it was replaced and disconnected, and the new one is sent
-    /// `hello` with `windows`.
-    pub fn accept(&mut self, windows: Vec<OpenWindow>) -> io::Result<Option<Accepted>> {
-        let stream = match self.listener.accept() {
+    /// Takes the next waiting connection, if there is one. With no controller it becomes the
+    /// controller and is sent `hello` with `windows`. Otherwise the controller stays, and the
+    /// newcomer is sent an `error` saying so and closed.
+    pub fn accept(&mut self, windows: Vec<OpenWindow>) -> io::Result<Option<Arrival>> {
+        let mut stream = match self.listener.accept() {
             Ok((stream, _)) => stream,
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(None),
             Err(err) => return Err(err),
         };
         stream.set_nonblocking(true)?;
-        let watched = stream.try_clone()?;
 
         if self.controller.is_some() {
-            self.send(&Event::Error {
-                message: "replaced by a controller that connected later".to_owned(),
-            });
-            self.disconnect();
+            // The line fits a fresh connection's buffer; a peer that is already gone is no loss.
+            let _ = stream.write_all(&to_line(&Event::Error {
+                message: REFUSAL.to_owned(),
+            }));
+            return Ok(Some(Arrival::Refused));
         }
+        let watched = stream.try_clone()?;
 
         self.connections += 1;
         let id = ConnectionId(self.connections);
@@ -133,14 +166,16 @@ impl Server {
             windows,
         });
 
-        Ok(Some(Accepted {
+        Ok(Some(Arrival::Controller(Accepted {
             id,
             stream: watched,
-        }))
+        })))
     }
 
-    /// Reads what connection `id` has sent. Lines that are not requests are answered with
-    /// [`Event::Error`] and otherwise skipped.
+    /// Reads up to [`MAX_READ_BYTES`] of what connection `id` has sent, leaving the rest for
+    /// the next call, so that a controller that never stops writing can not keep the caller
+    /// here. Lines that are not requests are answered with [`Event::Error`] and otherwise
+    /// skipped.
     pub fn read(&mut self, id: ConnectionId) -> Incoming {
         let mut incoming = Incoming::default();
         let mut replies = Vec::new();
@@ -151,13 +186,18 @@ impl Server {
         };
 
         let mut chunk = [0; 4096];
-        loop {
-            let lines = match controller.stream.read(&mut chunk) {
+        let mut taken = 0;
+        while taken < MAX_READ_BYTES {
+            let room = chunk.len().min(MAX_READ_BYTES - taken);
+            let lines = match controller.stream.read(&mut chunk[..room]) {
                 Ok(0) => {
                     incoming.closed = true;
                     break;
                 }
-                Ok(count) => controller.received.push(&chunk[..count]),
+                Ok(count) => {
+                    taken += count;
+                    controller.received.push(&chunk[..count])
+                }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => {
@@ -233,8 +273,61 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.disconnect();
+        // The lock file stays. Were it removed, a server that had already opened it could go on
+        // to lock a file that no longer has the name, while the next one locks a new file.
         let _ = fs::remove_file(&self.path);
     }
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = OsString::from(path);
+    name.push(suffix);
+    name.into()
+}
+
+fn in_use(path: &Path, why: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AddrInUse,
+        format!("`{}` {why}", path.display()),
+    )
+}
+
+/// Takes the lock that says the socket at `path` has a server.
+fn lock(path: &Path) -> io::Result<File> {
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(with_suffix(path, ".lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(in_use(path, "has a compositor listening on it")),
+        Err(TryLockError::Error(err)) => Err(err),
+    }
+}
+
+/// Binds a socket that only its owner can connect to at `path`, replacing whatever is there.
+///
+/// A socket gets its permissions from the umask when it is bound, so it is bound out of reach,
+/// inside a directory nobody else can enter, made private, and only then moved into place.
+/// The caller holds the lock, so the directory is nobody else's.
+fn bind_private(path: &Path) -> io::Result<UnixListener> {
+    let staging = with_suffix(path, ".new");
+    match fs::remove_dir_all(&staging) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    DirBuilder::new().mode(0o700).create(&staging)?;
+
+    let staged = staging.join("s");
+    let bound = UnixListener::bind(&staged).and_then(|listener| {
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&staged, path)?;
+        Ok(listener)
+    });
+    let _ = fs::remove_dir_all(&staging);
+    bound
 }
 
 fn parse(line: Line) -> Result<Option<Request>, String> {

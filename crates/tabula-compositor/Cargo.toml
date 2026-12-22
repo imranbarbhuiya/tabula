@@ -35,3 +35,8 @@ smithay = { version = "0.7.1", optional = true, default-features = false, featur
 ] }
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter"] }
+
+# The headless check talks to the compositor as a Wayland client.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }

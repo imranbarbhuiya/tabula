@@ -140,7 +140,8 @@ impl Arranger {
             let offered = windows.iter().find(|info| info.id == *window);
             matches!(
                 (wanted, offered),
-                (Some(LayoutContent::Client { app_id }), Some(info)) if app_id == info.app_id
+                (Some(LayoutContent::Client { app_id }), Some(info))
+                    if app_id.as_str() == info.app_id
             )
         });
 
@@ -157,7 +158,10 @@ impl Arranger {
             if self.showing.contains_key(&surface.id) {
                 continue;
             }
-            if let Some(oldest) = waiting.iter().position(|info| info.app_id == app_id) {
+            if let Some(oldest) = waiting
+                .iter()
+                .position(|info| info.app_id == app_id.as_str())
+            {
                 self.showing
                     .insert(surface.id.clone(), waiting.remove(oldest).id);
             }

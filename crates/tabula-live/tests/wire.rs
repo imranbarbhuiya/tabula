@@ -26,11 +26,9 @@ fn script() -> Script {
         steps: vec![
             Step::Expect(Matcher::Text("what is on my calendar today?".to_owned())),
             Step::Emit(Event::SpeechStarted),
-            Step::Emit(Event::Audio(AudioFrame {
-                sample_rate: 24_000,
-                channels: 1,
-                samples: vec![0, i16::MAX, i16::MIN],
-            })),
+            Step::Emit(Event::Audio(
+                AudioFrame::new(24_000, 1, vec![0, i16::MAX, i16::MIN]).unwrap(),
+            )),
             Step::Emit(Event::Transcript {
                 speaker: Speaker::Model,
                 text: "Let me check.".to_owned(),
@@ -77,18 +75,10 @@ fn a_script_serialises_to_the_same_json() {
 #[test]
 fn inputs_round_trip_through_their_json_shape() {
     let inputs = vec![
-        Input::Audio(AudioFrame {
-            sample_rate: 16_000,
-            channels: 2,
-            samples: vec![1, -2],
-        }),
-        Input::Video(VideoFrame {
-            width: 2,
-            height: 1,
-            format: PixelFormat::Rgb8,
-            data: vec![255, 0, 0, 0, 255, 0],
-            timestamp_micros: 33_333,
-        }),
+        Input::Audio(AudioFrame::new(16_000, 2, vec![1, -2]).unwrap()),
+        Input::Video(
+            VideoFrame::new(2, 1, PixelFormat::Rgb8, vec![255, 0, 0, 0, 255, 0], 33_333).unwrap(),
+        ),
         Input::Text("hello".to_owned()),
         Input::ToolResult {
             call_id: "call_1".to_owned(),

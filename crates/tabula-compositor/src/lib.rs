@@ -22,6 +22,10 @@
 //! - When windows share an app id, each surface naming it shows one of them, oldest first, and
 //!   the rest wait. [`arrange`] has the exact rule. This includes a second window opened by a
 //!   program that is already shown, such as a dialog.
+//! - A popup, such as a menu, is kept inside its window's placement: it is moved or resized as
+//!   its program allows until it fits. A popup that asks for the keyboard gets it only if its
+//!   window has it, and is dismissed otherwise. The keyboard goes back to the window when the
+//!   popup closes, and the popup is dismissed if the layout moves the keyboard away first.
 //!
 //! # Trying it
 //!
@@ -34,6 +38,15 @@
 //!
 //! With one, `examples/controller.rs` sends the layouts typed into it and prints what the
 //! compositor reports.
+//!
+//! `tests/headless` does all of this unattended: it starts the compositor on a virtual X
+//! display with terminals and a client of its own, and checks the screen, the keyboard and the
+//! control channel. It needs `Xvfb`, `xdotool` and `foot`, and runs only when told they are
+//! there:
+//!
+//! ```sh
+//! TABULA_HEADLESS=1 cargo test -p tabula-compositor --test headless -- --test-threads=1
+//! ```
 //!
 //! # Platforms
 //!

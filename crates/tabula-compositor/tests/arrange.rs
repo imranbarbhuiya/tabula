@@ -2,7 +2,7 @@ use tabula_compositor::{
     arrange::{Arranger, Plan, Rect, Shown, Size, WindowInfo, placement_rect},
     control::WindowId,
 };
-use tabula_scene::{Layout, LayoutContent, LayoutSurface, Placement, Region, SurfaceId};
+use tabula_scene::{AppId, Layout, LayoutContent, LayoutSurface, Placement, Region, SurfaceId};
 
 const OUTPUT: Size = Size { w: 1280, h: 800 };
 
@@ -22,7 +22,7 @@ fn client(name: &str, app_id: &str, placement: Placement) -> LayoutSurface {
     LayoutSurface {
         id: id(name),
         content: LayoutContent::Client {
-            app_id: app_id.to_owned(),
+            app_id: AppId::new(app_id).unwrap(),
         },
         placement,
     }

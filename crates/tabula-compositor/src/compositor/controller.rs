@@ -5,8 +5,8 @@ use std::{env, ffi::OsStr, path::PathBuf};
 use smithay::reexports::calloop::{self, Interest, LoopHandle, Mode, PostAction, generic::Generic};
 use tracing::{info, warn};
 
-use super::{Error, LoopData, state::State};
-use crate::control::{self, Accepted, Request, Server};
+use super::{Error, LoopData};
+use crate::control::{self, Accepted, Arrival, Server};
 
 /// Opens the control socket at `path`, or failing that next to the Wayland socket.
 pub fn bind(path: Option<PathBuf>, wayland_socket: &OsStr) -> Result<Server, Error> {
@@ -38,12 +38,15 @@ pub fn watch(handle: &LoopHandle<'static, LoopData>, server: &Server) -> Result<
         move |_, _, data| {
             let windows = data.state.open_windows();
             match data.state.control.accept(windows) {
-                Ok(Some(accepted)) => {
+                Ok(Some(Arrival::Controller(accepted))) => {
                     info!("controller connected");
                     if let Err(err) = watch_connection(&connections, accepted) {
                         warn!("failed to watch the controller's connection: {err}");
                         data.state.control.disconnect();
                     }
+                }
+                Ok(Some(Arrival::Refused)) => {
+                    info!("turned a connection away: there is a controller already");
                 }
                 Ok(None) => {}
                 Err(err) => warn!("failed to accept a controller: {err}"),
@@ -64,10 +67,11 @@ fn watch_connection(
             Generic::new(stream, Interest::READ, Mode::Level),
             move |_, _, data| {
                 let incoming = data.state.control.read(id);
-                for request in incoming.requests {
-                    data.state.handle_request(request);
+                let closed = incoming.closed;
+                if let Some(layout) = incoming.into_layout() {
+                    data.state.set_layout(layout);
                 }
-                Ok(if incoming.closed {
+                Ok(if closed {
                     info!("controller disconnected");
                     PostAction::Remove
                 } else {
@@ -77,12 +81,4 @@ fn watch_connection(
         )
         .map(drop)
         .map_err(|err| err.error)
-}
-
-impl State {
-    fn handle_request(&mut self, request: Request) {
-        match request {
-            Request::SetLayout { layout } => self.set_layout(layout),
-        }
-    }
 }
