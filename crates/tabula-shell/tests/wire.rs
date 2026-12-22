@@ -50,11 +50,13 @@ fn hello_round_trips_through_its_pinned_json_form() {
         &ServerMessage::Hello {
             text_mode: true,
             max_message_bytes: 65536,
+            max_stage_side: 32768,
         },
         r#"{
   "type": "hello",
   "text_mode": true,
-  "max_message_bytes": 65536
+  "max_message_bytes": 65536,
+  "max_stage_side": 32768
 }"#,
     );
 }
@@ -267,6 +269,7 @@ fn messages_reject_unknown_tags_and_fields() {
             "type": "hello",
             "text_mode": true,
             "max_message_bytes": 65536,
+            "max_stage_side": 32768,
             "voice": true
         }))
         .contains("unknown field")

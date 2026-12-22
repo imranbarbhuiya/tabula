@@ -592,6 +592,7 @@ async fn mirror(socket: &mut WebSocket, page: &Page, seat: &Seat, outbox: &mut O
     let hello = encode(&ServerMessage::Hello {
         text_mode: page.takes_lines(),
         max_message_bytes: MAX_CLIENT_MESSAGE_BYTES,
+        max_stage_side: MAX_STAGE_SIDE,
     });
     if socket.send(Message::Text(hello)).await.is_err() {
         return;
@@ -633,7 +634,7 @@ async fn mirror(socket: &mut WebSocket, page: &Page, seat: &Seat, outbox: &mut O
                     Some(Ok(Message::Text(text))) => match receive(page, seat, &text) {
                         Ok(unsent) => waiting = unsent,
                         Err(refusal) => {
-                            close(socket, close_code::POLICY, refusal).await;
+                            close(socket, close_code::POLICY, &refusal).await;
                             return;
                         }
                     },
@@ -651,14 +652,14 @@ async fn mirror(socket: &mut WebSocket, page: &Page, seat: &Seat, outbox: &mut O
 
 /// Takes in one message from a page. Gives back a typed line that the runtime has no room for
 /// yet, and the reason when the message is one to end the connection over.
-fn receive(page: &Page, seat: &Seat, text: &str) -> Result<Option<String>, &'static str> {
+fn receive(page: &Page, seat: &Seat, text: &str) -> Result<Option<String>, String> {
     let Ok(message) = serde_json::from_str::<ClientMessage>(text) else {
-        return Err("not a message the shell knows");
+        return Err("not a message the shell knows".to_owned());
     };
     match message {
         ClientMessage::Text { line } => {
             let Some(lines) = &page.lines else {
-                return Err("text mode is off");
+                return Err("text mode is off".to_owned());
             };
             match lines.try_send(line) {
                 Ok(()) => Ok(None),
@@ -671,10 +672,12 @@ fn receive(page: &Page, seat: &Seat, text: &str) -> Result<Option<String>, &'sta
         }
         ClientMessage::Stage(size) => {
             if size.width == 0 || size.height == 0 {
-                return Err("a stage is at least a pixel each way");
+                return Err("a stage is at least a pixel each way".to_owned());
             }
             if size.width > MAX_STAGE_SIDE || size.height > MAX_STAGE_SIDE {
-                return Err("a stage is at most 32768 pixels each way");
+                return Err(format!(
+                    "a stage is at most {MAX_STAGE_SIDE} pixels each way"
+                ));
             }
             seat.report(size);
             Ok(None)
@@ -687,7 +690,7 @@ async fn room_for_a_line(lines: &Option<mpsc::Sender<String>>) -> Option<mpsc::P
     lines.as_ref()?.reserve().await.ok()
 }
 
-async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
+async fn close(socket: &mut WebSocket, code: u16, reason: &str) {
     let frame = CloseFrame {
         code,
         reason: reason.into(),

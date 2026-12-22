@@ -177,6 +177,31 @@ export async function scripted({ context, report, binary, shot }) {
       await s.page.close();
     }
 
+    // A server that believes less than this page's stage is wide. Reporting that stage would
+    // cost the page its connection, each time it connected again.
+    {
+      const longest = 640;
+      const s = await open({ maxStageSide: longest });
+      await s.scene(1, [web("note", "<h1>a note</h1>")]);
+      await report.attempt(
+        "a stage with a side longer than the server believes is not reported, and one within that is",
+        `no stage message until the viewport is ${longest}x${longest}, and then one of that size`,
+        async () => {
+          const before = await snapshot(s.page);
+          await s.page.setViewportSize({ width: longest, height: longest });
+          await until("the page to report the stage it has now", () =>
+            s.toldStage() === `${longest}x${longest}` ? true : undefined,
+          );
+          const reports = s.received.filter((message) => message.type === "stage");
+          return {
+            ok: before.stage[0] > longest && reports.every(({ width, height }) => Math.max(width, height) <= longest),
+            seen: `a stage of ${before.stage.map(Math.round).join("x")} at first; reported ${reports.map(({ width, height }) => `${width}x${height}`).join(", ")}`,
+          };
+        },
+      );
+      await s.page.close();
+    }
+
     // What the document comes to when it is given whole, to compare the piecewise ones with.
     const whole = await open();
     await whole.scene(1, [web("guide", STEPS)]);

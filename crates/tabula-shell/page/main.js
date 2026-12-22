@@ -26,12 +26,19 @@ const stage = new Stage(stageArea, () => {
 /** The size of the stage as the server was last told it on this connection. */
 let reported = "";
 
-/** Tells the server the size of the stage, unless that is what it was told last. */
+/** The longest side of a stage the server believes. It says so when it greets the page. */
+let maxStageSide = Infinity;
+
+/**
+ * Tells the server the size of the stage, unless that is what it was told last or a size the
+ * server refuses, which would cost the connection.
+ */
 function reportStage() {
   const { width, height } = stageArea.getBoundingClientRect();
   const size = { width: Math.round(width), height: Math.round(height) };
   const told = `${size.width}x${size.height}`;
-  if (told === reported || size.width < 1 || size.height < 1) return;
+  const believed = Math.min(size.width, size.height) >= 1 && Math.max(size.width, size.height) <= maxStageSide;
+  if (told === reported || !believed) return;
   if (connection.send({ type: "stage", ...size }) === "sent") reported = told;
 }
 
@@ -47,6 +54,7 @@ const connection = new Connection(
         // one stands, and this one has not been told the stage.
         standing.show(null);
         textLine.toggle(message.text_mode);
+        maxStageSide = message.max_stage_side;
         reported = "";
         reportStage();
         break;

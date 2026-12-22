@@ -90,6 +90,7 @@ struct Page {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     text_mode: bool,
     max_message_bytes: usize,
+    max_stage_side: u32,
     /// The epoch of `scene`. Empty until the first scene, which no server's epoch is.
     epoch: String,
     scene: Scene,
@@ -107,11 +108,12 @@ struct Page {
 impl Page {
     /// Connects and reads as far as the first scene.
     async fn connect(addr: SocketAddr) -> Self {
-        let (socket, text_mode, max_message_bytes) = open(addr).await;
+        let (socket, text_mode, max_message_bytes, max_stage_side) = open(addr).await;
         let mut page = Self {
             socket,
             text_mode,
             max_message_bytes,
+            max_stage_side,
             epoch: String::new(),
             scene: Scene::default(),
             scenes_received: 0,
@@ -130,7 +132,12 @@ impl Page {
 
     /// Connects again as a page does that lost its connection: it still holds its scene.
     async fn reconnect(&mut self, addr: SocketAddr) {
-        (self.socket, self.text_mode, self.max_message_bytes) = open(addr).await;
+        (
+            self.socket,
+            self.text_mode,
+            self.max_message_bytes,
+            self.max_stage_side,
+        ) = open(addr).await;
     }
 
     /// Takes in one message. Ops that do not follow the page's scene fail the test, as they
@@ -233,18 +240,19 @@ impl Page {
     }
 }
 
-/// Opens a socket and reads the greeting: whether text mode is on, and the largest message the
-/// server takes.
-async fn open(addr: SocketAddr) -> (WebSocketStream<MaybeTlsStream<TcpStream>>, bool, usize) {
+/// Opens a socket and reads the greeting: whether text mode is on, the largest message the
+/// server takes, and the longest side of a stage it believes.
+async fn open(addr: SocketAddr) -> (WebSocketStream<MaybeTlsStream<TcpStream>>, bool, usize, u32) {
     let (mut socket, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
     let ServerMessage::Hello {
         text_mode,
         max_message_bytes,
+        max_stage_side,
     } = read(&mut socket).await
     else {
         panic!("the first message must be hello");
     };
-    (socket, text_mode, max_message_bytes)
+    (socket, text_mode, max_message_bytes, max_stage_side)
 }
 
 async fn read(socket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> ServerMessage<'static> {
@@ -880,16 +888,33 @@ async fn a_stage_of_no_size_or_of_no_screens_size_is_refused() {
         assert_eq!(shell.handle.stage_size(), Some(TELEVISION), "{report}");
     }
 
-    // The longest side that is believed is believed.
+    // The longest side the greeting names is believed, and a pixel more is refused by that
+    // number, so a page that keeps to its greeting is never turned away.
     let shell = shell(false).await;
     let mut wall = Page::connect(shell.local_addr()).await;
-    wall.send(r#"{"type":"stage","width":32768,"height":32768}"#)
-        .await;
+    let longest = wall.max_stage_side;
+    assert_eq!(longest, 32768);
+    wall.send(&format!(
+        r#"{{"type":"stage","width":{longest},"height":{longest}}}"#
+    ))
+    .await;
     let largest = StageSize {
-        width: 32768,
-        height: 32768,
+        width: longest,
+        height: longest,
     };
     stage_becomes(&shell, largest).await;
+    wall.send(&format!(
+        r#"{{"type":"stage","width":{},"height":1080}}"#,
+        longest + 1
+    ))
+    .await;
+    assert_eq!(
+        wall.closed().await,
+        (
+            CloseCode::Policy,
+            format!("a stage is at most {longest} pixels each way")
+        )
+    );
 }
 
 /// Where the stage ends when the input is on the page is for a browser to say, and the browser

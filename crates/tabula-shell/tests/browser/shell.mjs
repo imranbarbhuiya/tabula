@@ -349,16 +349,23 @@ export class Scripted {
   /**
    * @param {import("playwright").BrowserContext} context
    * @param {string} url
-   * @param {{textMode?: boolean, prepare?: (page: import("playwright").Page) => Promise<void>}} [options]
+   * @param {{textMode?: boolean, maxStageSide?: number, prepare?: (page: import("playwright").Page) => Promise<void>}} [options]
    */
-  static async open(context, url, { textMode = false, prepare } = {}) {
+  static async open(context, url, { textMode = false, maxStageSide = 32768, prepare } = {}) {
     const scripted = new Scripted();
     const page = await context.newPage();
     await prepare?.(page);
     await page.routeWebSocket(/\/ws$/, (socket) => {
       scripted.#socket = socket;
       socket.onMessage((message) => scripted.received.push(JSON.parse(String(message))));
-      socket.send(JSON.stringify({ type: "hello", text_mode: textMode, max_message_bytes: 65536 }));
+      socket.send(
+        JSON.stringify({
+          type: "hello",
+          text_mode: textMode,
+          max_message_bytes: 65536,
+          max_stage_side: maxStageSide,
+        }),
+      );
     });
     await page.goto(url);
     await connected(page);

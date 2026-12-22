@@ -2,7 +2,7 @@
  * @typedef {import("./stage.js").Scene} Scene
  * @typedef {import("./stage.js").Op} Op
  * @typedef {import("./captions.js").Caption} Caption
- * @typedef {{type: "hello", text_mode: boolean, max_message_bytes: number}
+ * @typedef {{type: "hello", text_mode: boolean, max_message_bytes: number, max_stage_side: number}
  *   | {type: "scene", epoch: string, scene: Scene}
  *   | {type: "ops", revision: number, ops: Op[]}
  *   | ({type: "caption"} & Caption)

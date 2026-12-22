@@ -12,10 +12,11 @@
 //! Every WebSocket message is one JSON object in a text frame, tagged by `type`: a
 //! [`ServerMessage`] going to the page, a [`ClientMessage`] coming from it.
 //!
-//! A page that connects receives `hello`, which says whether to offer the text input and how
-//! large a message the server reads, then a `scene`, then the `ops` applied since that scene
-//! was captured, then the last `standing` message if there has been one and `text_mode_ended`
-//! if text mode has ended, then whatever happens next as it happens. `ops` carries the revision the
+//! A page that connects receives `hello`, which says whether to offer the text input, how
+//! large a message the server reads and how long a side of a stage it believes, then a `scene`,
+//! then the `ops` applied since that scene was captured, then the last `standing` message if
+//! there has been one and `text_mode_ended` if text mode has ended, then whatever happens next
+//! as it happens. `ops` carries the revision the
 //! scene reaches once those ops are applied, which is always the previous revision plus one. A
 //! page that sees a later revision than that has missed a message: it closes the socket and
 //! connects again.
@@ -36,8 +37,9 @@
 //!
 //! A page answers `hello` with `stage`, the size of the area it places surfaces in, and sends
 //! it again whenever that size changes. A size with a side of nothing, or with one longer than
-//! any screen has, ends the connection. With several pages connected, the stage is as large as
-//! the latest of their reports says, and a page that leaves takes its report with it.
+//! `hello` said is believed, ends the connection, so a page keeps such a size to itself. With
+//! several pages connected, the stage is as large as the latest of their reports says, and a
+//! page that leaves takes its report with it.
 //!
 //! # Isolation
 //!

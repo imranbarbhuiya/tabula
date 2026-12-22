@@ -44,6 +44,9 @@ pub enum ServerMessage<'a> {
         /// The largest message, in bytes of UTF-8, that the server reads from a page. A page
         /// that sends a larger one is disconnected, so it must refuse to send it.
         max_message_bytes: usize,
+        /// The longest side of a stage, in CSS pixels, that the server believes. A page that
+        /// reports a stage with a longer one is disconnected, so it must not report it.
+        max_stage_side: u32,
     },
     /// The whole scene.
     ///
@@ -86,6 +89,6 @@ pub enum ClientMessage {
     Text { line: String },
     /// The size of the page's stage. A page sends it when it has been greeted and whenever the
     /// size changes. One that is not at least a pixel each way is refused, and so is one with
-    /// a side longer than any screen has.
+    /// a side longer than the `max_stage_side` of the greeting.
     Stage(StageSize),
 }
