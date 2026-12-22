@@ -14,6 +14,10 @@
 //! - [`Writer`] writes one document from a brief.
 //! - [`serve`] runs a runtime behind its shell until it is told to stop.
 //!
+//! Nothing here writes to standard output or standard error. What went wrong is returned, and
+//! what whoever runs the system should hear meanwhile is a [`Trouble`], given to the function
+//! that [`Runtime::on_trouble`] was told.
+//!
 //! ```no_run
 //! # async fn start(
 //! #     front: impl tabula_model::Model + 'static,
@@ -27,7 +31,8 @@
 //! let lines = shell.lines.take().ok_or("text mode is on")?;
 //! let session = TextProvider::new(front).connect(session_config()).await?;
 //! println!("open {}", shell.url());
-//! let runtime = Runtime::new(session, shell.handle.clone(), lines, Writer::new(writer));
+//! let runtime = Runtime::new(session, shell.handle.clone(), lines, Writer::new(writer))
+//!     .on_trouble(|trouble| eprintln!("{trouble}"));
 //! tabula_agent::serve(runtime, shell, async {
 //!     let _ = tokio::signal::ctrl_c().await;
 //! })
@@ -53,7 +58,7 @@ use tabula_shell::Shell;
 
 pub use prompts::{FRONT_INSTRUCTIONS, WRITER_INSTRUCTIONS};
 pub use retry::RetryPolicy;
-pub use runtime::{Runtime, RuntimeError};
+pub use runtime::{Runtime, RuntimeError, Trouble};
 pub use text::TextProvider;
 pub use tools::{session_config, tools};
 pub use writer::Writer;
@@ -78,9 +83,10 @@ pub(crate) fn release(mut stream: ResponseStream) {
 /// page is left holding an unfinished one. Every page is sent the last of the screen and of
 /// the captions before its connection closes.
 ///
-/// A session that fails does not take the screen down with it. The failure is written to
-/// standard error with its causes, and the shell keeps serving the last screen, under the
-/// caption that tells the person, until `stop` resolves. The failure is then returned.
+/// A session that fails does not take the screen down with it. The runtime reports it as
+/// [`Trouble::SessionFailed`], and the shell keeps serving the last screen, without the input
+/// and under the standing message that tells the person, until `stop` resolves. The failure is
+/// then returned.
 pub async fn serve(
     runtime: Runtime,
     shell: Shell,
@@ -88,9 +94,7 @@ pub async fn serve(
 ) -> Result<(), RuntimeError> {
     tokio::pin!(stop);
     let ended = runtime.run_until(&mut stop).await;
-    if let Err(error) = &ended {
-        eprintln!("tabula: {}", with_causes(error));
-        eprintln!("tabula: the page keeps showing the last screen until this is stopped");
+    if ended.is_err() {
         stop.await;
     }
     shell.shutdown().await;

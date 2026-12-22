@@ -17,7 +17,7 @@ const LIVE_CAPACITY: usize = 1024;
 const MIN_BACKLOG_BYTES: usize = 64 * 1024;
 
 /// What pages are sent, already encoded: a snapshot of the scene, the ops applied since it was
-/// taken, and the live stream.
+/// taken, what stands beside the scene until it is changed, and the live stream.
 ///
 /// The scene is serialised only when a snapshot is taken, never per patch, so streaming a
 /// document in small chunks costs each chunk its own size.
@@ -37,9 +37,14 @@ struct State {
     snapshot: Utf8Bytes,
     backlog: Vec<Utf8Bytes>,
     backlog_bytes: usize,
+    /// The last `standing` message, once there has been one.
+    standing: Option<Utf8Bytes>,
+    /// The last `text_mode` message, once there has been one.
+    text_mode: Option<Utf8Bytes>,
 }
 
-/// Everything a page needs to reach the current scene, then stay on it.
+/// Everything a page needs to reach the current scene and what stands beside it, then stay
+/// on them.
 pub(crate) struct Subscription {
     pub(crate) catch_up: Vec<Utf8Bytes>,
     pub(crate) live: broadcast::Receiver<Utf8Bytes>,
@@ -59,6 +64,8 @@ impl Feed {
                 snapshot: encode_scene(server, 0, &scene),
                 backlog: Vec::new(),
                 backlog_bytes: 0,
+                standing: None,
+                text_mode: None,
             }),
             live: broadcast::Sender::new(LIVE_CAPACITY),
         }
@@ -95,13 +102,33 @@ impl Feed {
         self.broadcast(encode(&ServerMessage::Caption(caption)));
     }
 
+    /// Replaces the standing message on every page, and for pages that connect later.
+    pub(crate) fn standing(&self, text: Option<String>) {
+        let frame = encode(&ServerMessage::Standing { text });
+        let mut state = self.lock();
+        state.standing = Some(frame.clone());
+        self.broadcast(frame);
+    }
+
+    /// Tells every page whether to offer the input from now on. A page that connects later
+    /// is told in its greeting, and one that is started again from a scene is told here.
+    pub(crate) fn text_mode(&self, on: bool) {
+        let frame = encode(&ServerMessage::TextMode { on });
+        let mut state = self.lock();
+        state.text_mode = Some(frame.clone());
+        self.broadcast(frame);
+    }
+
     // Subscribing and publishing both hold the lock, so a subscriber's catch-up ends exactly
     // where its live stream begins.
     pub(crate) fn subscribe(&self) -> Subscription {
         let state = self.lock();
-        let mut catch_up = Vec::with_capacity(1 + state.backlog.len());
+        let mut catch_up = Vec::with_capacity(3 + state.backlog.len());
         catch_up.push(state.snapshot.clone());
         catch_up.extend(state.backlog.iter().cloned());
+        // A page that fell behind may have missed either of these, so it is sent them again.
+        catch_up.extend(state.standing.clone());
+        catch_up.extend(state.text_mode.clone());
         Subscription {
             catch_up,
             live: self.live.subscribe(),

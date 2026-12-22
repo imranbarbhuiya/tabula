@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::Router;
@@ -23,11 +23,11 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::error::ShellError;
 use crate::feed::{Feed, Subscription, encode};
 use crate::host::names_server;
-use crate::protocol::{Caption, ClientMessage, ServerMessage};
+use crate::protocol::{Caption, ClientMessage, ServerMessage, StageSize};
 
 const LINE_CAPACITY: usize = 64;
 
-/// A page only ever sends typed lines.
+/// A page sends typed lines and the size of its stage, and nothing larger than a line.
 const MAX_CLIENT_MESSAGE_BYTES: usize = 64 * 1024;
 
 /// How many sockets may wait for the server to give them a task. A handshake that finds no room
@@ -119,6 +119,10 @@ pub struct Shell {
     ///
     /// A page whose lines are not being read is kept waiting with its next one, and is sent the
     /// scene all the while.
+    ///
+    /// Dropping or closing the receiver ends text mode: every page takes its input away, and a
+    /// page that connects later is not offered one. An input that is on a page always has
+    /// someone to read its lines.
     pub lines: Option<mpsc::Receiver<String>>,
     local_addr: SocketAddr,
     stopping: watch::Sender<bool>,
@@ -146,9 +150,11 @@ impl Shell {
         let (stopping, stopped) = watch::channel(false);
         let (sockets_tx, sockets_rx) = mpsc::channel(SOCKET_BACKLOG);
 
+        let stage = Arc::new(Mutex::new(None));
         let page = Page {
             feed: Arc::clone(&feed),
             lines: lines_tx,
+            stage: Arc::clone(&stage),
             stopped,
         };
         let server = tokio::spawn(serve(
@@ -159,7 +165,7 @@ impl Shell {
         ));
 
         Ok(Self {
-            handle: ShellHandle { feed },
+            handle: ShellHandle { feed, stage },
             lines: lines_rx,
             local_addr,
             stopping,
@@ -196,6 +202,7 @@ impl Drop for Shell {
 #[derive(Clone)]
 pub struct ShellHandle {
     feed: Arc<Feed>,
+    stage: Arc<Mutex<Option<StageSize>>>,
 }
 
 impl std::fmt::Debug for ShellHandle {
@@ -228,13 +235,38 @@ impl ShellHandle {
     pub fn caption(&self, caption: Caption) {
         self.feed.caption(caption);
     }
+
+    /// Puts a message on every page that stays there, where a caption would fade, and that a
+    /// page which connects later is shown as well. It replaces the standing message before it,
+    /// and `None` takes it away.
+    pub fn standing(&self, text: Option<String>) {
+        self.feed.standing(text);
+    }
+
+    /// How large the stage is that surfaces are placed in, as a page last reported it. `None`
+    /// until a page has.
+    ///
+    /// With several pages connected this is the size of whichever reported last, on connecting
+    /// or on being resized. It is kept when that page leaves, since the screen it was on is
+    /// most likely still the screen.
+    pub fn stage_size(&self) -> Option<StageSize> {
+        *self.stage.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[derive(Clone)]
 struct Page {
     feed: Arc<Feed>,
     lines: Option<mpsc::Sender<String>>,
+    stage: Arc<Mutex<Option<StageSize>>>,
     stopped: watch::Receiver<bool>,
+}
+
+impl Page {
+    /// Whether a line typed now would have someone to read it.
+    fn takes_lines(&self) -> bool {
+        self.lines.as_ref().is_some_and(|lines| !lines.is_closed())
+    }
 }
 
 /// Accepts connections until the server is told to stop, then gives those still busy
@@ -249,9 +281,14 @@ async fn serve(
     let mut connections = JoinSet::new();
     let stop = until_stopped(page.stopped.clone());
     tokio::pin!(stop);
+    let mut text_mode = page.lines.is_some();
     loop {
         tokio::select! {
             () = &mut stop => break,
+            () = until_no_one_reads(&page.lines), if text_mode => {
+                text_mode = false;
+                page.feed.text_mode(false);
+            }
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     let stopped = page.stopped.clone();
@@ -496,7 +533,7 @@ async fn send_all(
 /// Keeps one page on the current scene until it leaves or breaks the protocol.
 async fn mirror(socket: &mut WebSocket, page: &Page, outbox: &mut Outbox) {
     let hello = encode(&ServerMessage::Hello {
-        text_mode: page.lines.is_some(),
+        text_mode: page.takes_lines(),
         max_message_bytes: MAX_CLIENT_MESSAGE_BYTES,
     });
     if socket.send(Message::Text(hello)).await.is_err() {
@@ -569,10 +606,18 @@ fn receive(page: &Page, text: &str) -> Result<Option<String>, &'static str> {
             match lines.try_send(line) {
                 Ok(()) => Ok(None),
                 Err(TrySendError::Full(line)) => Ok(Some(line)),
-                // The runtime dropped its receiver, which is its way of not listening. The
-                // page stays connected so that it keeps mirroring the scene.
+                // The runtime dropped its receiver, which ends text mode. This line was sent
+                // before its page could know. The page stays connected so that it keeps
+                // mirroring the scene.
                 Err(TrySendError::Closed(_)) => Ok(None),
             }
+        }
+        ClientMessage::Stage(size) => {
+            if size.width == 0 || size.height == 0 {
+                return Err("a stage is at least a pixel each way");
+            }
+            *page.stage.lock().unwrap_or_else(PoisonError::into_inner) = Some(size);
+            Ok(None)
         }
     }
 }
@@ -590,6 +635,15 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
     // Best effort: the page may already be gone, and one that has stopped reading must not hold
     // up a shutdown.
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.send(Message::Close(Some(frame)))).await;
+}
+
+/// Waits until the receiver of typed lines is dropped or closed. Never returns when text mode
+/// was off from the start.
+async fn until_no_one_reads(lines: &Option<mpsc::Sender<String>>) {
+    match lines {
+        Some(lines) => lines.closed().await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn until_stopped(mut stopped: watch::Receiver<bool>) {

@@ -1,3 +1,5 @@
+use std::mem;
+
 use tabula_live::Speaker;
 use tabula_shell::Caption;
 
@@ -6,7 +8,9 @@ use tabula_shell::Caption;
 /// What the model says in one go often comes as several utterances, with tool calls between
 /// them. They are shown as one line, so that an utterance is not wiped off the screen by the
 /// next one a moment later. The line starts afresh once the model answers something new: the
-/// person has spoken, a notice was sent, or the model was cut off.
+/// person has spoken, a notice was sent, or an utterance ended as interrupted. That last is
+/// how a reply ends that was cut off or taken back, and how a sentence ends that the provider
+/// said in passing, such as that it is trying again.
 #[derive(Debug, Default)]
 pub(crate) struct Captions {
     user: Line,
@@ -55,11 +59,14 @@ impl Captions {
         line.caption(speaker, is_final)
     }
 
-    /// The model was cut off in the middle of an utterance. Gives the caption that settles its
-    /// line as it stands.
+    /// An utterance of the model's ended as interrupted, so nothing reads on from its line.
+    /// Gives the caption that settles the line as it stands, when the utterance was cut off
+    /// before its last fragment and the line is therefore not settled yet.
     pub(crate) fn cut_off(&mut self) -> Option<Caption> {
         self.model.stale = true;
-        self.model.speaking = false;
+        if !mem::take(&mut self.model.speaking) {
+            return None;
+        }
         self.model.caption(Speaker::Model, true)
     }
 
@@ -158,6 +165,34 @@ mod tests {
         assert_eq!(
             captions.hear(Speaker::Model, "Sure.", false),
             caption(Speaker::Model, "Sure.", false)
+        );
+    }
+
+    #[test]
+    fn a_sentence_said_in_passing_is_replaced_by_what_is_said_next() {
+        let mut captions = Captions::default();
+        captions.hear(Speaker::User, "show me a guide", true);
+        captions.hear(Speaker::Model, "Putting up a guide.", false);
+        captions.hear(Speaker::Model, "", true);
+
+        // The whole utterance arrives, final fragment included, and then ends as interrupted.
+        assert_eq!(
+            captions.hear(Speaker::Model, "One moment.", false),
+            caption(Speaker::Model, "Putting up a guide. One moment.", false)
+        );
+        assert_eq!(
+            captions.hear(Speaker::Model, "", true),
+            caption(Speaker::Model, "Putting up a guide. One moment.", true)
+        );
+        assert_eq!(
+            captions.cut_off(),
+            None,
+            "the line was settled by its last fragment, and is not sent twice"
+        );
+
+        assert_eq!(
+            captions.hear(Speaker::Model, "It is being written now.", false),
+            caption(Speaker::Model, "It is being written now.", false)
         );
     }
 

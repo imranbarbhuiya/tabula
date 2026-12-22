@@ -5,8 +5,10 @@
  * @typedef {{type: "hello", text_mode: boolean, max_message_bytes: number}
  *   | {type: "scene", epoch: string, scene: Scene}
  *   | {type: "ops", revision: number, ops: Op[]}
- *   | ({type: "caption"} & Caption)} ServerMessage
- * @typedef {{type: "text", line: string}} ClientMessage
+ *   | ({type: "caption"} & Caption)
+ *   | {type: "standing", text: string | null}
+ *   | {type: "text_mode", on: boolean}} ServerMessage
+ * @typedef {{type: "text", line: string} | {type: "stage", width: number, height: number}} ClientMessage
  * @typedef {"sent" | "offline" | "too_large"} Sent
  */
 

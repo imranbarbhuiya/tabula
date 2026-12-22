@@ -74,8 +74,9 @@ chooses where the page is served (a free loopback port by default), and `--front
 and `--writer-model <id>` choose the models that talk and that write. Ctrl-C stops it.
 
 A request to the model that talks is retried for about a minute when it fails. If it still
-fails, the page says so and keeps showing the last screen until you stop the process, and the
-terminal says why. The conversation is sent whole with every request and nothing shortens it
+fails, the page says so in a message that stays, takes the input away and keeps showing the
+last screen until you stop the process, and the terminal says why. A page opened or reloaded
+after that is told the same. The conversation is sent whole with every request and nothing shortens it
 yet, so a very long session ends this way too, once it outgrows what the model takes.
 
 Without a key, the same runtime plays a short canned exchange:

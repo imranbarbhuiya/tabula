@@ -17,6 +17,22 @@ pub struct Caption {
     pub is_final: bool,
 }
 
+/// How large a page's stage is, in CSS pixels. The stage is the part of the page that surfaces
+/// are placed in: the whole viewport, less the band the text input takes when it is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl StageSize {
+    /// How many times as wide as it is tall the stage is.
+    pub fn aspect(self) -> f64 {
+        f64::from(self.width) / f64::from(self.height)
+    }
+}
+
 /// What the server sends to a page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -46,6 +62,20 @@ pub enum ServerMessage<'a> {
         ops: Cow<'a, [Op]>,
     },
     Caption(Caption),
+    /// A message that stays on the page, where a caption would fade: for something that holds
+    /// until further notice. It replaces the standing message before it, and a `text` of null
+    /// takes it away. A page that connects later is sent the last one.
+    Standing {
+        // Without this a message that leaves `text` out would read as one that takes the
+        // standing message away.
+        #[serde(deserialize_with = "Option::deserialize")]
+        text: Option<String>,
+    },
+    /// Whether the page should offer the single-line input from now on, sent when that changes
+    /// after `hello`. A page that connects later is told in its `hello`.
+    TextMode {
+        on: bool,
+    },
 }
 
 /// What a page sends to the server.
@@ -54,4 +84,7 @@ pub enum ServerMessage<'a> {
 pub enum ClientMessage {
     /// A line typed into the input. Refused when text mode is off.
     Text { line: String },
+    /// The size of the page's stage. A page sends it when it has been greeted and whenever the
+    /// size changes. One that is not at least a pixel each way is refused.
+    Stage(StageSize),
 }

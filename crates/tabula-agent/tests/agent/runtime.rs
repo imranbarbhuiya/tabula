@@ -2,12 +2,14 @@
 //! a WebSocket client standing in for the page.
 
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tabula_agent::{
-    Runtime, RuntimeError, TextProvider, WRITER_INSTRUCTIONS, Writer, serve, session_config,
+    Runtime, RuntimeError, TextProvider, Trouble, WRITER_INSTRUCTIONS, Writer, serve,
+    session_config,
 };
 use tabula_live::{LiveError, Provider};
 use tabula_model::{
@@ -171,28 +173,36 @@ struct Page {
     scene: Scene,
     ops: Vec<Op>,
     captions: Vec<Caption>,
+    /// The message that stands on the page, when there is one.
+    standing: Option<String>,
+    /// Whether the page offers the input.
+    text_mode: bool,
 }
 
 impl Page {
+    /// Connects a page, which is offered the input.
     async fn connect(addr: SocketAddr) -> Self {
+        let page = Self::connect_any(addr).await;
+        assert!(page.text_mode, "the greeting must offer the input");
+        page
+    }
+
+    /// Connects a page, whether or not it is offered the input.
+    async fn connect_any(addr: SocketAddr) -> Self {
         let (socket, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
         let mut page = Self {
             socket,
             scene: Scene::default(),
             ops: Vec::new(),
             captions: Vec::new(),
+            standing: None,
+            text_mode: false,
         };
         let deadline = Instant::now() + PATIENCE;
-        assert!(
-            matches!(
-                page.read(deadline).await,
-                ServerMessage::Hello {
-                    text_mode: true,
-                    ..
-                }
-            ),
-            "the first message must be hello, with text mode on"
-        );
+        let ServerMessage::Hello { text_mode, .. } = page.read(deadline).await else {
+            panic!("the first message must be hello");
+        };
+        page.text_mode = text_mode;
         let ServerMessage::Scene { scene, .. } = page.read(deadline).await else {
             panic!("the second message must be the scene");
         };
@@ -235,6 +245,8 @@ impl Page {
                 self.ops.extend(patch.ops);
             }
             ServerMessage::Caption(caption) => self.captions.push(caption),
+            ServerMessage::Standing { text } => self.standing = text,
+            ServerMessage::TextMode { on } => self.text_mode = on,
         }
     }
 
@@ -267,6 +279,22 @@ impl Page {
     async fn type_line(&mut self, line: &str) {
         let message = json!({ "type": "text", "line": line }).to_string();
         self.socket.send(Message::text(message)).await.unwrap();
+    }
+
+    /// Says how large the page's stage is, as a page does once it has been greeted.
+    async fn report_stage(&mut self, width: u32, height: u32) {
+        let message = json!({ "type": "stage", "width": width, "height": height }).to_string();
+        self.socket.send(Message::text(message)).await.unwrap();
+    }
+
+    /// Whether the page stands as one does whose session has failed: told so in a message
+    /// that stays, and without an input.
+    fn says_the_session_is_lost(&self) -> bool {
+        let told = self
+            .standing
+            .as_deref()
+            .is_some_and(|text| text.starts_with("I can't reach the model"));
+        told && !self.text_mode
     }
 
     fn surface(&self, name: &str) -> &Surface {
@@ -412,8 +440,11 @@ async fn a_typed_line_is_answered_with_captions_and_a_document_that_grows_on_scr
     assert_eq!(written[0].max_output_tokens, 64_000);
     let asked_for = news(&written[0]);
     assert!(
-        asked_for.starts_with("Surface title: Tea guide\n"),
-        "{asked_for}"
+        asked_for.starts_with(
+            "Surface title: Tea guide\nWhere it sits: the surface fills the whole screen, a \
+             television in landscape, most often 16:9.\n"
+        ),
+        "no page has said how large its stage is: {asked_for}"
     );
     assert!(
         asked_for.ends_with(&format!("Brief:\n{BRIEF}")),
@@ -1155,16 +1186,23 @@ async fn a_failed_session_tells_the_person_and_leaves_no_document_open() {
 
     page.type_line("show me how to make tea").await;
 
-    page.until("the person to be told", |page| {
-        page.captions.iter().any(|caption| {
-            caption.speaker == Speaker::Model && caption.text.starts_with("I can't reach the model")
-        })
-    })
+    page.until(
+        "the person to be told, and the input to be taken away",
+        Page::says_the_session_is_lost,
+    )
     .await;
     assert!(
         matches!(page.document("guide"), Some((_, false))),
         "the surface must not be left open: {:#?}",
         page.scene
+    );
+    assert!(
+        !page
+            .captions
+            .iter()
+            .any(|caption| caption.text.contains("I can't reach the model")),
+        "a caption fades, so this is not said in one: {:#?}",
+        page.captions
     );
     pen.dropped().await;
     let ended = stage.runtime.await.unwrap();
@@ -1351,15 +1389,11 @@ async fn a_failed_session_leaves_its_last_screen_up_until_it_is_stopped() {
     let pen = writer.response();
     let mut served = Served::start(front, writer).await;
     let page = &mut served.page;
-    let told = |page: &Page| {
-        page.captions.iter().any(|caption| {
-            caption.speaker == Speaker::Model && caption.text.starts_with("I can't reach the model")
-        })
-    };
     let settled = |page: &Page| matches!(page.document("guide"), Some((note, false)) if note.contains("This could not be written."));
 
     page.type_line("show me how to make tea").await;
-    page.until("the person to be told", told).await;
+    page.until("the person to be told", Page::says_the_session_is_lost)
+        .await;
     page.until("the document to be settled", settled).await;
     pen.dropped().await;
 
@@ -1368,9 +1402,18 @@ async fn a_failed_session_leaves_its_last_screen_up_until_it_is_stopped() {
         !served.ended.is_finished(),
         "a session that failed must not take the screen down with it"
     );
-    // A page that is opened only now still finds the screen.
-    let mut late = Page::connect(served.addr).await;
+    // A page that is opened only now still finds the screen, is told what happened, and is
+    // not offered an input whose lines no one would read.
+    let mut late = Page::connect_any(served.addr).await;
+    assert!(!late.text_mode);
     late.until("the last screen", settled).await;
+    late.until("the message that stands", Page::says_the_session_is_lost)
+        .await;
+
+    // A line that was typed before the page knew is not answered, and costs it nothing.
+    page.type_line("hello?").await;
+    settle().await;
+    assert!(page.says_the_session_is_lost());
 
     served.stop.send(()).unwrap();
     page.until_closed().await;
@@ -1676,4 +1719,463 @@ async fn a_failed_surface_is_revised_from_what_was_asked_for_and_not_from_its_no
         results(&front.requests()[7])[0].0["screen"]["back_to_front"][0]["document"],
         "complete"
     );
+}
+
+const RETRYING: &str = "One moment, I'm having trouble reaching the model I think with.";
+
+fn amend(call_id: &str, change: &str) -> StreamItem {
+    call(
+        call_id,
+        "revise_surface",
+        json!({ "id": "guide", "mode": "amend", "brief": change }),
+    )
+}
+
+#[tokio::test]
+async fn a_second_amendment_after_the_first_has_begun_amends_the_document_that_was_whole() {
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says_nothing(),
+        says_nothing(),
+        vec![
+            amend("call_2", "Make the heading green."),
+            finish(StopReason::ToolUse),
+        ],
+        says("Making it green."),
+        vec![
+            amend("call_3", "Add a sixth step."),
+            finish(StopReason::ToolUse),
+        ],
+        says("And a sixth step."),
+        says("That did not work."),
+    ]);
+    let writer = Paced::default();
+    let first = writer.response();
+    let second = writer.response();
+    let third = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+
+    page.type_line("show me how to make tea").await;
+    page.until("the surface to open", |page| page.is_writing("guide", ""))
+        .await;
+    first.write(GUIDE).await;
+    first.finish(StopReason::EndTurn).await;
+    page.until("the guide", |page| page.shows("guide", GUIDE))
+        .await;
+    asked(&front, 3).await;
+    settle().await;
+
+    // The first amendment has begun to arrive when the second is asked for.
+    page.type_line("make the heading green").await;
+    page.hears(Speaker::Model, "Making it green.").await;
+    second.write(GREEN_GUIDE).await;
+    page.until("the green guide to start", |page| {
+        page.is_writing("guide", GREEN_GUIDE)
+    })
+    .await;
+    page.type_line("and add a sixth step").await;
+    page.hears(Speaker::Model, "And a sixth step.").await;
+    second.dropped().await;
+
+    assert!(
+        page.shows("guide", GUIDE),
+        "the whole document is back on screen until the new one starts to arrive: {:?}",
+        page.document("guide")
+    );
+    let asked_for = news(&writer.requests()[2]);
+    assert!(
+        asked_for.ends_with(&format!(
+            "The surface shows this document now:\n\n<current_document>\n{GUIDE}\n\
+             </current_document>\n\nChange to make:\nMake the heading green.\n\n\
+             A change asked for afterwards: Add a sixth step."
+        )),
+        "both changes are made to the document that was whole: {asked_for}"
+    );
+
+    // And that document is what a failure goes back to.
+    third.write("<!doctype html><h1>Six").await;
+    page.until("the new document to start", |page| {
+        page.is_writing("guide", "<!doctype html><h1>Six")
+    })
+    .await;
+    third.fail(ModelError::ConnectionLost(None)).await;
+    page.hears(Speaker::Model, "That did not work.").await;
+    assert!(page.shows("guide", GUIDE));
+    assert!(
+        news(&front.requests()[7]).contains("The surface still shows the document it had before"),
+        "{}",
+        news(&front.requests()[7])
+    );
+    assert_eq!(writer.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn the_sentence_about_retrying_is_replaced_by_what_the_model_says_next() {
+    let busy = || ScriptedResponse::rejected(overloaded());
+    let front = ScriptedModel::new([
+        // The request that carries a line.
+        busy(),
+        busy(),
+        vec![
+            text("Putting up a guide."),
+            open_guide("call_1"),
+            finish(StopReason::ToolUse),
+        ]
+        .into(),
+        // The one that carries the result of a call.
+        busy(),
+        busy(),
+        says("It is being written now.").into(),
+        // The one that carries a notice.
+        busy(),
+        busy(),
+        says("There it is.").into(),
+    ]);
+    let writer = Paced::default();
+    let pen = writer.response();
+    let mut stage = Stage::start(front.clone(), writer).await;
+    let page = &mut stage.page;
+
+    page.type_line("show me how to make tea").await;
+    page.hears(Speaker::Model, RETRYING).await;
+    page.hears(Speaker::Model, "Putting up a guide.").await;
+    page.hears(Speaker::Model, "It is being written now.").await;
+    pen.write(GUIDE).await;
+    pen.finish(StopReason::EndTurn).await;
+    page.hears(Speaker::Model, "There it is.").await;
+
+    assert_eq!(front.requests().len(), 9);
+    let glued: Vec<&Caption> = page
+        .captions
+        .iter()
+        .filter(|caption| caption.text.contains(RETRYING) && !caption.text.ends_with(RETRYING))
+        .collect();
+    assert!(
+        glued.is_empty(),
+        "nothing may be added to that sentence: {glued:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_after_a_call_stands_alone() {
+    let front = ScriptedModel::new([vec![
+        text("Putting up a guide."),
+        open_guide("call_1"),
+        finish(StopReason::Refusal),
+    ]]);
+    let mut stage = Stage::start(front, ScriptedModel::default()).await;
+    let page = &mut stage.page;
+
+    page.type_line("show me something you won't").await;
+
+    page.hears(Speaker::Model, "I can't help with that.").await;
+    assert!(
+        page.scene.surfaces().is_empty(),
+        "the call of a refused turn is not carried out"
+    );
+    let run_together: Vec<&Caption> = page
+        .captions
+        .iter()
+        .filter(|caption| caption.text.contains("guide. I can't"))
+        .collect();
+    assert!(run_together.is_empty(), "{run_together:#?}");
+}
+
+#[tokio::test]
+async fn a_refusal_in_the_turn_after_a_call_stands_alone_as_well() {
+    let front = ScriptedModel::new([
+        vec![
+            text("Putting up a guide."),
+            open_guide("call_1"),
+            finish(StopReason::ToolUse),
+        ],
+        vec![finish(StopReason::Refusal)],
+    ]);
+    let writer = Paced::default();
+    let pen = writer.response();
+    let mut stage = Stage::start(front, writer).await;
+    let page = &mut stage.page;
+
+    page.type_line("show me something you won't").await;
+
+    page.hears(Speaker::Model, "I can't help with that.").await;
+    assert!(
+        page.was_said(Speaker::Model, "Putting up a guide.") && page.is_writing("guide", ""),
+        "the turn before the refusal stands, and its call was carried out"
+    );
+    let run_together: Vec<&Caption> = page
+        .captions
+        .iter()
+        .filter(|caption| caption.text.contains("guide. I can't"))
+        .collect();
+    assert!(run_together.is_empty(), "{run_together:#?}");
+    drop(pen);
+}
+
+/// A change of exactly the longest length a call may ask for, which `number` tells apart.
+fn longest_change(number: usize) -> String {
+    let start = format!("Change {number}: ");
+    format!("{start}{}", "x".repeat(8_000 - start.len()))
+}
+
+#[tokio::test]
+async fn changes_that_wait_for_a_writer_are_limited_and_one_too_many_is_refused() {
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says_nothing(),
+        says_nothing(),
+        vec![
+            amend("call_2", &longest_change(1)),
+            amend("call_3", &longest_change(2)),
+            amend("call_4", &longest_change(3)),
+            finish(StopReason::ToolUse),
+        ],
+        says("Two of those are on their way."),
+        says("Done."),
+    ]);
+    let writer = Paced::default();
+    let first = writer.response();
+    let second = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+
+    page.type_line("show me how to make tea").await;
+    page.until("the surface to open", |page| page.is_writing("guide", ""))
+        .await;
+    first.write(GUIDE).await;
+    first.finish(StopReason::EndTurn).await;
+    page.until("the guide", |page| page.shows("guide", GUIDE))
+        .await;
+    asked(&front, 3).await;
+    settle().await;
+
+    // Three changes arrive in one turn, so the writer of each is called off by the next
+    // before it has so much as asked its model.
+    page.type_line("three long changes").await;
+    page.hears(Speaker::Model, "Two of those are on their way.")
+        .await;
+
+    let answered = results(&front.requests()[4]);
+    assert_eq!(answered[0].0["status"], "writing");
+    assert_eq!(answered[1].0["status"], "writing");
+    assert_eq!(
+        answered[2],
+        (
+            json!({ "error": "brief: with this one, the changes waiting to be made to surface `guide` come to 24000 characters, and the most is 16000. Nothing was changed. Wait for the notice that its document is finished and ask for this change then, or use mode \"replace\" with a brief that says everything the document should show." }),
+            true
+        )
+    );
+    assert!(page.shows("guide", GUIDE), "the document is still whole");
+
+    // The refused change stopped nothing: the two before it are made to the whole document.
+    assert_eq!(writer.requests().len(), 2);
+    let asked_for = news(&writer.requests()[1]);
+    assert!(
+        asked_for.ends_with(&format!(
+            "<current_document>\n{GUIDE}\n</current_document>\n\nChange to make:\n{}\n\n\
+             A change asked for afterwards: {}",
+            longest_change(1),
+            longest_change(2)
+        )),
+        "{}",
+        &asked_for[..asked_for.len().min(400)]
+    );
+    second.write(GREEN_GUIDE).await;
+    second.finish(StopReason::EndTurn).await;
+    page.hears(Speaker::Model, "Done.").await;
+    assert!(page.shows("guide", GREEN_GUIDE));
+}
+
+#[tokio::test]
+async fn a_document_that_was_never_whole_refuses_a_change_it_could_not_keep() {
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says("One moment."),
+        vec![
+            amend("call_2", &longest_change(1)),
+            amend("call_3", &longest_change(2)),
+            amend("call_4", &longest_change(3)),
+            finish(StopReason::ToolUse),
+        ],
+        says("Two of those are on their way."),
+        says("Done."),
+    ]);
+    let writer = Paced::default();
+    let first = writer.response();
+    let second = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+
+    // The first document is still being written when the changes are asked for, so each of
+    // them starts it over from the brief and every change so far.
+    page.type_line("show me how to make tea").await;
+    page.hears(Speaker::Model, "One moment.").await;
+    first.write(GUIDE_START).await;
+    page.until("the document to start", |page| {
+        page.is_writing("guide", GUIDE_START)
+    })
+    .await;
+    page.type_line("three long changes").await;
+    page.hears(Speaker::Model, "Two of those are on their way.")
+        .await;
+    first.dropped().await;
+
+    let answered = results(&front.requests()[3]);
+    assert_eq!(answered[0].0["status"], "writing");
+    assert_eq!(answered[1].0["status"], "writing");
+    assert_eq!(
+        answered[2],
+        (
+            json!({ "error": "brief: surface `guide` has no finished document to make a change to, so it would be written again from its brief and every change asked for since. With this one those changes come to 24000 characters, and the most is 16000. Nothing was changed. Use mode \"replace\" with a brief that says everything the document should show." }),
+            true
+        )
+    );
+
+    // Nothing that was accepted is missing from what the document is written from.
+    assert_eq!(writer.requests().len(), 2);
+    let asked_for = news(&writer.requests()[1]);
+    assert!(
+        asked_for.ends_with(&format!(
+            "Brief:\n{BRIEF}\n\nA change asked for afterwards: {}\n\n\
+             A change asked for afterwards: {}",
+            longest_change(1),
+            longest_change(2)
+        )),
+        "{}",
+        &asked_for[..asked_for.len().min(400)]
+    );
+    second.write(GUIDE).await;
+    second.finish(StopReason::EndTurn).await;
+    page.hears(Speaker::Model, "Done.").await;
+    assert!(page.shows("guide", GUIDE));
+}
+
+#[tokio::test]
+async fn the_writer_is_told_the_shape_of_the_stage_a_page_reported() {
+    let front = ScriptedModel::new([
+        vec![
+            open_guide("call_1"),
+            open(
+                "call_2",
+                "timer",
+                "Timer",
+                json!({ "kind": "region", "x": 0.5, "y": 0, "w": 0.5, "h": 1 }),
+            ),
+            finish(StopReason::ToolUse),
+        ],
+        says("Two things coming."),
+    ]);
+    let writer = Paced::default();
+    let pens = [writer.response(), writer.response()];
+    let mut stage = Stage::start(front, writer.clone()).await;
+    let page = &mut stage.page;
+
+    // A page in text mode at 1280 by 720, where the input's band leaves the stage 640 tall.
+    page.report_stage(1280, 640).await;
+    page.type_line("a tea guide and a timer").await;
+    page.hears(Speaker::Model, "Two things coming.").await;
+
+    let asked_for: Vec<String> = writer.requests().iter().map(news).collect();
+    assert!(
+        asked_for[0].starts_with(
+            "Surface title: Tea guide\nWhere it sits: the surface fills the whole screen, which \
+             makes its viewport about 2.0 times as wide as it is tall.\n"
+        ),
+        "{}",
+        asked_for[0]
+    );
+    assert!(
+        asked_for[1].contains("which makes its viewport about 1.0 times as wide as it is tall."),
+        "{}",
+        asked_for[1]
+    );
+    assert!(
+        asked_for.iter().all(|asked| !asked.contains("16:9")),
+        "{asked_for:#?}"
+    );
+    drop(pens);
+}
+
+#[tokio::test]
+async fn troubles_are_told_to_whoever_runs_the_runtime() {
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)].into(),
+        says_nothing().into(),
+        ScriptedResponse::rejected(bad_key()),
+    ]);
+    let writer = Paced::default();
+    let pen = writer.response();
+    let (shell, runtime) = shell_and_runtime(front, Writer::new(writer).with_retry(NO_DELAY)).await;
+    let troubles = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::clone(&troubles);
+    let runtime = runtime.on_trouble(move |trouble| told.lock().unwrap().push(trouble));
+    let running = tokio::spawn(runtime.run());
+    let mut page = Page::connect(shell.local_addr()).await;
+
+    page.type_line("show me how to make tea").await;
+    page.until("the surface to open", |page| page.is_writing("guide", ""))
+        .await;
+    pen.write(GUIDE_START).await;
+    page.until("the document to start", |page| {
+        page.is_writing("guide", GUIDE_START)
+    })
+    .await;
+    pen.fail(overloaded()).await;
+
+    // The writer's failure is told the front model, whose session then fails as well.
+    let ended = running.await.unwrap();
+    assert!(matches!(ended, Err(RuntimeError::Session(_))), "{ended:?}");
+    let troubles = troubles.lock().unwrap().clone();
+    assert_eq!(
+        troubles,
+        [
+            Trouble::WritingFailed {
+                surface: id("guide"),
+                detail: "the model provider is overloaded: busy".to_owned(),
+            },
+            Trouble::SessionFailed {
+                detail: "the session with the front model failed: the live session failed: the \
+                         model provider rejected the credentials: invalid x-api-key"
+                    .to_owned(),
+            },
+        ]
+    );
+    assert_eq!(
+        troubles[0].to_string(),
+        "writing the document of surface `guide` failed: the model provider is overloaded: busy"
+    );
+    drop(shell);
+}
+
+/// Everything the library has to say goes to whoever runs it, through a [`Trouble`] or a
+/// returned error. Only the binary writes to the terminal.
+#[test]
+fn only_the_binary_writes_to_the_terminal() {
+    let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&sources).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().is_some_and(|name| name == "main.rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        // Doc comments may show a caller printing: only code is looked at.
+        for (number, line) in source.lines().enumerate() {
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                continue;
+            }
+            for printing in ["eprintln!", "eprint!", "println!", "print!(", "dbg!"] {
+                assert!(
+                    !code.contains(printing),
+                    "{}:{}: {line}",
+                    path.display(),
+                    number + 1
+                );
+            }
+        }
+        checked += 1;
+    }
+    assert!(checked >= 8, "only {checked} source files were found");
 }

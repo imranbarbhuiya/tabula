@@ -4,7 +4,8 @@
 //! [`Shell::bind`] serves the page and one WebSocket endpoint, `/ws`. The runtime keeps the
 //! authoritative [`Scene`](tabula_scene::Scene) and, after every patch it applies, calls
 //! [`ShellHandle::applied`] with the ops and the scene they produced. Every connected page
-//! mirrors that scene, and typed lines come back on [`Shell::lines`] when text mode is on.
+//! mirrors that scene, and typed lines come back on [`Shell::lines`] when text mode is on. A
+//! page also says how large its stage is, which [`ShellHandle::stage_size`] gives.
 //!
 //! # Protocol
 //!
@@ -13,7 +14,8 @@
 //!
 //! A page that connects receives `hello`, which says whether to offer the text input and how
 //! large a message the server reads, then a `scene`, then the `ops` applied since that scene
-//! was captured, then whatever happens next as it happens. `ops` carries the revision the
+//! was captured, then the last `standing` message and the last `text_mode` message if there
+//! have been any, then whatever happens next as it happens. `ops` carries the revision the
 //! scene reaches once those ops are applied, which is always the previous revision plus one. A
 //! page that sees a later revision than that has missed a message: it closes the socket and
 //! connects again.
@@ -25,6 +27,15 @@
 //! what the page shows, the page keeps what it shows and skips the ops up to its own revision,
 //! so nothing on screen is rebuilt. Any other scene, on a new connection or in the middle of
 //! one, replaces everything the page holds.
+//!
+//! A `caption` is shown for a while and fades. A `standing` message stays until the next one
+//! replaces it or takes it away, and is part of what a new page catches up on, so it is how a
+//! page is told what holds until further notice. Text mode ends when the receiver of
+//! [`Shell::lines`] is dropped or closed: connected pages are sent `text_mode` and take their
+//! input away, and a page that connects afterwards is greeted with text mode off.
+//!
+//! A page answers `hello` with `stage`, the size of the area it places surfaces in, and sends
+//! it again whenever that size changes.
 //!
 //! # Isolation
 //!
@@ -72,6 +83,6 @@ mod protocol;
 mod server;
 
 pub use error::ShellError;
-pub use protocol::{Caption, ClientMessage, ServerMessage};
+pub use protocol::{Caption, ClientMessage, ServerMessage, StageSize};
 pub use server::{Shell, ShellConfig, ShellHandle};
 pub use tabula_live::Speaker;

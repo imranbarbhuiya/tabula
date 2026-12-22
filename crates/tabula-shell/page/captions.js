@@ -7,6 +7,23 @@
 const FINAL_LINGER_MS = 5000;
 const UNFINISHED_LINGER_MS = 10000;
 
+/** The one message that stays on screen until the server replaces it or takes it away. */
+export class Standing {
+  #element;
+
+  /** @param {HTMLElement} element */
+  constructor(element) {
+    this.#element = element;
+  }
+
+  /** @param {string | null} text */
+  show(text) {
+    const shown = text?.trim() ?? "";
+    this.#element.textContent = shown;
+    this.#element.hidden = shown === "";
+  }
+}
+
 /** Subtitles: one line per speaker, replaced by each caption from that speaker. */
 export class Captions {
   /** @type {Map<Speaker, Line>} */

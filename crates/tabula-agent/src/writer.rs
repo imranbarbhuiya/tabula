@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use tabula_model::{Message, Model, ModelError, Request, StopReason, StreamItem};
 use tabula_scene::{Placement, SurfaceId};
+use tabula_shell::StageSize;
 use tokio::sync::mpsc;
 use tokio::time::{Interval, MissedTickBehavior, interval, sleep, timeout};
 
@@ -23,15 +24,15 @@ const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 /// Longer than a model that is still working stays silent for.
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// The shape of the screen that a placement is described against.
-const SCREEN_ASPECT: f64 = 16.0 / 9.0;
+/// The shape a screen is taken to have until a page has said what shape its stage is.
+const USUAL_ASPECT: f64 = 16.0 / 9.0;
 
 /// Writes the document of one surface at a time with a text model. Cloning is cheap, and
 /// clones share the model.
 ///
 /// Each document is one request: [`WRITER_INSTRUCTIONS`] as the system prompt and a single
-/// message that holds the brief, where the surface sits and, for an amendment, the document
-/// it shows now. The model's text is the document. It is passed on in pieces no more often
+/// message that holds the brief, where the surface sits, what shape that makes it and, for an
+/// amendment, the document it shows now. The model's text is the document. It is passed on in pieces no more often
 /// than the flush interval, with a Markdown code fence around it taken off.
 ///
 /// A request that fails before any of the document was passed on is sent again as the
@@ -189,6 +190,8 @@ impl fmt::Debug for Writer {
 pub(crate) struct Commission {
     pub title: String,
     pub placement: Placement,
+    /// How large the stage is that the placement is a share of, when a page has said.
+    pub stage: Option<StageSize>,
     /// What the document should contain, or the change to make to `current`.
     pub brief: String,
     /// The document to amend, when the surface is to keep what it shows apart from a change.
@@ -201,10 +204,11 @@ impl Commission {
         let Self {
             title,
             placement,
+            stage,
             brief,
             current,
         } = self;
-        let place = describe(placement);
+        let place = describe(placement, *stage);
         match current {
             None => format!("Surface title: {title}\nWhere it sits: {place}\n\nBrief:\n{brief}"),
             Some(current) => format!(
@@ -217,21 +221,28 @@ impl Commission {
     }
 }
 
-/// A placement in words a model lays a document out by.
-fn describe(placement: &Placement) -> String {
+/// A placement in words a model lays a document out by. The shape it comes to is worked out
+/// from the stage a page reported. Until one has, the screen is taken to be a television.
+fn describe(placement: &Placement, stage: Option<StageSize>) -> String {
+    let aspect = stage.map_or(USUAL_ASPECT, StageSize::aspect);
+    let television = match stage {
+        Some(_) => "",
+        None => ", a television in landscape, most often 16:9",
+    };
     match placement {
-        Placement::Fullscreen => {
-            "the surface fills the whole screen, a television in landscape, most often 16:9."
-                .to_owned()
-        }
+        Placement::Fullscreen if stage.is_some() => format!(
+            "the surface fills the whole screen, which makes its viewport about {aspect:.1} \
+             times as wide as it is tall."
+        ),
+        Placement::Fullscreen => format!("the surface fills the whole screen{television}."),
         Placement::Region(region) => {
             let percent = |fraction: f64| (fraction * 100.0).round();
-            let shape = region.w() * SCREEN_ASPECT / region.h();
+            let shape = region.w() * aspect / region.h();
             format!(
-                "the surface is a region of the screen, a television in landscape, most often \
-                 16:9. It covers {}% of the screen's width and {}% of its height, with its left \
-                 edge {}% of the way across and its top edge {}% of the way down, which makes \
-                 its viewport about {shape:.1} times as wide as it is tall.",
+                "the surface is a region of the screen{television}. It covers {}% of the \
+                 screen's width and {}% of its height, with its left edge {}% of the way across \
+                 and its top edge {}% of the way down, which makes its viewport about \
+                 {shape:.1} times as wide as it is tall.",
                 percent(region.w()),
                 percent(region.h()),
                 percent(region.x()),
@@ -416,6 +427,7 @@ mod tests {
         Commission {
             title: "Tea guide".to_owned(),
             placement,
+            stage: None,
             brief: "Five steps for a pot of tea.".to_owned(),
             current: current.map(str::to_owned),
         }
@@ -446,6 +458,42 @@ mod tests {
             ),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_surface_is_described_by_the_shape_of_the_stage_a_page_reported() {
+        // Text mode at 1280 by 720: the input's band leaves a stage that is wider than 16:9.
+        let stage = Some(StageSize {
+            width: 1280,
+            height: 640,
+        });
+        let right_half = Placement::Region(Region::new(0.5, 0.0, 0.5, 1.0).unwrap());
+        let told = |placement| {
+            Commission {
+                stage,
+                ..commission(placement, None)
+            }
+            .message()
+        };
+
+        assert_eq!(
+            told(Placement::Fullscreen),
+            "Surface title: Tea guide\n\
+             Where it sits: the surface fills the whole screen, which makes its viewport about \
+             2.0 times as wide as it is tall.\n\n\
+             Brief:\nFive steps for a pot of tea."
+        );
+        let message = told(right_half);
+        assert!(
+            message.contains(
+                "Where it sits: the surface is a region of the screen. It covers 50% of the \
+                 screen's width and 100% of its height, with its left edge 50% of the way \
+                 across and its top edge 0% of the way down, which makes its viewport about \
+                 1.0 times as wide as it is tall."
+            ),
+            "{message}"
+        );
+        assert!(!told(Placement::Fullscreen).contains("16:9"));
     }
 
     #[test]

@@ -19,6 +19,7 @@ import {
   loadPlaywright,
   PATIENCE_MS,
   Report,
+  until,
 } from "../../../tabula-shell/tests/browser/harness.mjs";
 import {
   newContext,
@@ -30,6 +31,7 @@ import {
   sameRect,
   shownFrame,
   snapshot,
+  stagePlacement,
 } from "../../../tabula-shell/tests/browser/shell.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -50,12 +52,12 @@ function exampleBinary() {
 function startExample(binary) {
   const child = spawn(binary, [], { stdio: ["ignore", "pipe", "inherit"] });
   const exited = new Promise((resolved) => child.on("exit", resolved));
+  let printed = "";
   const url = new Promise((resolved, rejected) => {
     const timer = setTimeout(
       () => rejected(new Error(`waited ${PATIENCE_MS} ms for the example to print "shell: <url>"`)),
       PATIENCE_MS,
     );
-    let printed = "";
     child.stdout.on("data", (data) => {
       printed += data;
       const line = printed.split("\n").find((candidate) => candidate.startsWith("shell: "));
@@ -70,6 +72,12 @@ function startExample(binary) {
   });
   return {
     url,
+    /** What each writer was told about where its surface sits, in the order they were asked. */
+    placesTold: () =>
+      printed
+        .split("\n")
+        .filter((line) => line.startsWith("writer: "))
+        .map((line) => line.slice("writer: ".length)),
     exitCode: () => child.exitCode,
     async stop() {
       child.kill("SIGTERM");
@@ -123,20 +131,25 @@ async function finishedFrame(page, id, finished) {
  * @param {import("playwright").BrowserContext} context
  * @param {Report} report
  * @param {string} url
+ * @param {ReturnType<typeof startExample>} example
  * @param {(page: import("playwright").Page, name: string) => Promise<void>} shot
  */
-async function check(context, report, url, shot) {
+async function check(context, report, url, example, shot) {
   const page = await openShell(context, url);
   await page.evaluate(logCaptions);
 
-  {
-    const state = await snapshot(page);
-    report.check("the screen starts blank, with the input to type into", {
-      ok: state.surfaces.length === 0 && state.hasInput,
-      expected: "no surfaces and the text input",
-      seen: `${state.surfaces.length} surfaces, input present: ${state.hasInput}`,
-    });
-  }
+  const blank = await snapshot(page);
+  report.check("the screen starts blank, with the input to type into", {
+    ok: blank.surfaces.length === 0 && blank.hasInput,
+    expected: "no surfaces and the text input",
+    seen: `${blank.surfaces.length} surfaces, input present: ${blank.hasInput}`,
+  });
+  report.check(
+    "the stage starts at the top-left corner, spans the viewport and ends above the text input",
+    stagePlacement(blank),
+  );
+  /** How many times as wide as it is tall a share of the stage is, as a writer is told it. */
+  const shape = (w, h) => ((w * blank.stage[0]) / (h * blank.stage[1])).toFixed(1);
 
   // --- a typed line, answered and written ----------------------------------------------------
   await typeLine(page, "show me how to make tea");
@@ -263,6 +276,26 @@ async function check(context, report, url, shot) {
   );
 
   await report.attempt(
+    "each writer was told the shape its surface has on this page, not that of a 16:9 screen",
+    `the guide about ${shape(1, 1)} times as wide as it is tall, the timer about ${shape(0.4, 1)} times`,
+    async () => {
+      const told = await until("both writers to be asked", () =>
+        example.placesTold().length >= 2 ? example.placesTold() : undefined,
+      );
+      const says = (place, wanted) => place.includes(`about ${wanted} times as wide as it is tall`);
+      return {
+        ok:
+          told.length === 2 &&
+          says(told[0], shape(1, 1)) &&
+          says(told[1], shape(0.4, 1)) &&
+          told.every((place) => !place.includes("16:9")) &&
+          shape(1, 1) !== (16 / 9).toFixed(1),
+        seen: told.join(" | "),
+      };
+    },
+  );
+
+  await report.attempt(
     "moving the guide did not write it again",
     "the guide still the same frame, with one open and one finish in all",
     async () => {
@@ -273,6 +306,57 @@ async function check(context, report, url, shot) {
       return {
         ok: count("open") === 1 && count("finish_html") === 1 && count("set_content") === 0 && count("place") === 1 && steps === 5,
         seen: `${count("open")} open, ${count("finish_html")} finish, ${count("set_content")} replacements, ${count("place")} move, ${steps} steps still shown`,
+      };
+    },
+  );
+
+  // --- a third line, which the canned model has no answer to: the session fails ---------------
+  const LOST = "I can't reach the model I think with, so I can't answer. Start me again once that is fixed.";
+  await typeLine(page, "and one thing more");
+  await report.attempt(
+    "when the session fails the page says so, takes the input away and keeps the screen",
+    "the message standing, no input, the stage the whole viewport, and both surfaces still shown",
+    async () => {
+      await page.waitForFunction(() => !document.getElementById("standing").hidden);
+      await page.waitForFunction(() => document.getElementById("text-line") === null);
+      const state = await snapshot(page);
+      const placement = stagePlacement(state);
+      await shot(page, "agent-04-session-lost");
+      return {
+        ok: state.standing === LOST && !state.hasInput && placement.ok && state.surfaces.length === 2,
+        seen: `standing: ${JSON.stringify(state.standing)}; input present: ${state.hasInput}; ${placement.seen}; ${state.surfaces.length} surfaces`,
+      };
+    },
+  );
+
+  await report.attempt(
+    "the page still says so when every caption has faded and gone",
+    "the same message at full opacity, with no caption left on screen",
+    async () => {
+      await page.waitForFunction(() => document.querySelectorAll("#captions .caption").length === 0);
+      const state = await snapshot(page);
+      const opacity = await page.evaluate(() => getComputedStyle(document.getElementById("standing")).opacity);
+      return {
+        ok: state.standing === LOST && opacity === "1" && state.captions.length === 0,
+        seen: `standing: ${JSON.stringify(state.standing)} at opacity ${opacity}, ${state.captions.length} captions`,
+      };
+    },
+  );
+
+  await report.attempt(
+    "a page opened after the session failed is told as well, and is offered no input",
+    "the message standing, no input, and both surfaces",
+    async () => {
+      const late = await openShell(context, url);
+      await late.waitForFunction(() => !document.getElementById("standing").hidden);
+      await finishedFrame(late, "guide", FINISHED);
+      const state = await snapshot(late);
+      const placement = stagePlacement(state);
+      await shot(late, "agent-05-opened-afterwards");
+      await late.close();
+      return {
+        ok: state.standing === LOST && !state.hasInput && placement.ok && state.surfaces.length === 2,
+        seen: `standing: ${JSON.stringify(state.standing)}; input present: ${state.hasInput}; ${placement.seen}; ${state.surfaces.length} surfaces`,
       };
     },
   );
@@ -305,7 +389,7 @@ const shot = async (page, name) => {
 try {
   const context = await newContext(browser, errors);
   try {
-    await check(context, report, url, shot);
+    await check(context, report, url, example, shot);
   } catch (error) {
     report.check("the check ran to its end", {
       ok: false,

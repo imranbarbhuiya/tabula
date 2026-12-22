@@ -450,6 +450,7 @@ mod tests {
     use tabula_scene::Region;
 
     use super::*;
+    use crate::text::{MAX_TOOL_TURNS_IN_A_ROW, MAX_TOOL_TURNS_SINCE_A_LINE};
 
     fn refusal(name: &str, arguments: Value) -> String {
         parse(name, arguments).expect_err("the call should be refused")
@@ -735,9 +736,18 @@ mod tests {
         assert!(described(LOOK).contains("longer than 24000 characters"));
         assert!(FRONT_INSTRUCTIONS.contains("at most 8000 characters"));
         assert!(FRONT_INSTRUCTIONS.contains("at most 8 surfaces"));
+        assert!(FRONT_INSTRUCTIONS.contains("at most 8 turns of calls in a row"));
+        assert!(
+            FRONT_INSTRUCTIONS
+                .contains("at most 32 turns of calls between two things the person says")
+        );
         assert_eq!(
             (MAX_SURFACES, MAX_LOOK_CHARS, MAX_BRIEF_CHARS),
             (8, 24_000, 8_000)
+        );
+        assert_eq!(
+            (MAX_TOOL_TURNS_IN_A_ROW, MAX_TOOL_TURNS_SINCE_A_LINE),
+            (8, 32)
         );
     }
 }

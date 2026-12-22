@@ -18,6 +18,7 @@ import {
   settle,
   shownFrame,
   snapshot,
+  stagePlacement,
   near,
 } from "./shell.mjs";
 
@@ -94,6 +95,10 @@ export async function walk({ context, report, binary, shot }) {
         expected: "no surfaces, the input, background rgb(8, 9, 11)",
         seen: `${state.surfaces.length} surfaces, input present: ${state.hasInput}, background ${background}`,
       });
+      report.check(
+        "in text mode the stage starts at the top-left corner, spans the viewport and ends above the text input",
+        stagePlacement(state),
+      );
       await shot(page, "01-blank");
     }
 
@@ -695,6 +700,7 @@ export async function walk({ context, report, binary, shot }) {
         expected: `guide ${rounded(placed(FULL, state.stage))}, timer ${rounded(wanted)} with a document viewport of the same size, in the same element`,
         seen: `guide ${rounded(guideBox.rect)}, timer ${rounded(timerBox.rect)}, timer document viewport ${inner.join("x")}, same element: ${timerBox.serial === timer.serial}`,
       });
+      report.check("after resizing the stage still ends above the text input", stagePlacement(state));
       await shot(page, "15-resized-1000x800");
       await page.setViewportSize({ width: 1280, height: 720 });
       await page.waitForFunction(() => innerWidth === 1280);

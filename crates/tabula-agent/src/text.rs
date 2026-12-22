@@ -39,16 +39,22 @@ const REFUSED: &str = "I can't help with that.";
 /// the person is not left looking at silence.
 const RETRYING: &str = "One moment, I'm having trouble reaching the model I think with.";
 
-/// How many turns in a row the model may spend calling tools since the person last typed. A
-/// request takes one or two: one to change the screen, and now and then one more when a
-/// notice arrives. A model that goes on past this is going round in circles, and every round
-/// can start documents that are costly to write.
-const MAX_TOOL_TURNS: u32 = 8;
+/// How many turns the model may end in calls one after another, with no turn between them that
+/// ended any other way and no typed line. A request takes one or two: one to change the screen,
+/// and now and then one more to put a call right. A model that goes on past this is going
+/// round in circles, and every round can start documents that are costly to write.
+pub(crate) const MAX_TOOL_TURNS_IN_A_ROW: u32 = 8;
 
-/// What every call of a turn past [`MAX_TOOL_TURNS`] is answered with.
-const TOO_MANY_TOOL_TURNS: &str = "This call was not carried out. You have called tools for too \
-    many turns in a row since the person last spoke. Stop calling tools now, and tell the \
-    person in a sentence where things stand.";
+/// How many turns the model may end in calls between two lines the person types. A turn that
+/// ends in a reply starts the count in a row again, so a model that answers every notice with
+/// a call and a word could go on for as long as its own calls bring notices. This is what stops
+/// it, and it leaves room for every surface of a full screen to be written and put right a
+/// few times while the person only watches.
+pub(crate) const MAX_TOOL_TURNS_SINCE_A_LINE: u32 = 32;
+
+/// How every call of a turn past one of the two limits ends its answer.
+const STOP_AND_SPEAK: &str =
+    "Stop calling tools now, and tell the person in a sentence where things stand.";
 
 /// Added to the instructions of every session, because how a notice reaches the model is this
 /// provider's doing.
@@ -70,35 +76,46 @@ const NOTICE_FRAMING: &str = "A passage wrapped in <notice> tags is the system t
 ///   a result. An output that is a JSON object with an `error` member is given to the model as
 ///   a failed call, a JSON string as its text, and anything else as JSON. A result for a call
 ///   that is not waiting for one is dropped.
-/// - [`Input::Interrupt`] cuts the current answer off. While calls wait for results, it keeps
-///   the model from carrying on by itself: the results are still taken, and go to the model
-///   with the next line or notice.
+/// - [`Input::Interrupt`] cuts the current answer off, and calls a retry off that was being
+///   waited for. While calls wait for results, it keeps the model from carrying on by itself:
+///   the results are still taken, and go to the model with the next line or notice.
 /// - [`Input::Audio`] and [`Input::Video`] are ignored. There is nothing here to hear or see
 ///   them with, and a runtime that has a microphone need not know which provider it talks to.
 ///
 /// What comes out:
 ///
 /// - The model's text, as [`Event::Transcript`] fragments between [`Event::SpeechStarted`] and
-///   [`Event::SpeechStopped`]. An utterance ends with a final fragment that is empty.
+///   [`Event::SpeechStopped`]. An utterance ends with a final fragment that is empty. It ends
+///   when the reply does, or when the model speaks again after a call, and not at the call:
+///   until then a failure or a refusal can still take it back.
 /// - [`Event::ToolCall`] for each call of a turn, once the turn has ended asking for them.
 /// - No [`Event::Audio`].
 ///
 /// A request that fails in a way that allows it is sent again as the [`RetryPolicy`] says,
 /// which by default is six times over about a minute. Speech that was already under way is
 /// stopped as interrupted and starts over, and from the second retry on the person is told
-/// once, in a fixed sentence, that there is trouble. Any other failure, and one that outlasts
-/// the retries, ends the session with [`LiveError::Provider`], whose source is the
-/// [`ModelError`].
+/// once, in a fixed sentence, that there is trouble. That sentence is no part of any reply, so
+/// its utterance ends as interrupted too: whatever is said next takes its place rather than
+/// reading on from it. Any other failure, and one that outlasts the retries, ends the session
+/// with [`LiveError::Provider`], whose source is the [`ModelError`].
 ///
 /// A reply the model refuses to give is spoken as a short fixed sentence. What it had said of
-/// that reply is stopped as interrupted, and nothing of the turn is kept. The line or notice
-/// it refused to answer is forgotten with it, so that it does not stand in the way of every
-/// later request, unless it came with the results of calls, which the conversation needs.
+/// that reply is stopped as interrupted first, and a reply that had said nothing ends the same
+/// way, as an utterance without words: the sentence never reads on from what was said before
+/// it, in that turn or an earlier one. Nothing of the turn is kept. Everything it
+/// refused to answer is forgotten with it, so that it does not stand in the way of every later
+/// request: each line and notice at the end of the conversation, back to the last reply that
+/// was kept. A message that holds the results of calls is where the forgetting stops, since
+/// the conversation needs those, and it is kept whole.
 ///
-/// The model may spend eight turns in a row calling tools since the last [`Input::Text`]. The
-/// calls of a turn past that are not passed on: each is answered here with an error that
-/// tells the model to stop and speak. If it calls tools again all the same, those calls are
-/// answered likewise and the model is not asked again until a line or a notice arrives.
+/// Two limits keep a model from calling tools without end, and both count turns that ended in
+/// calls. At most eight may follow one another with no turn between them that ended in a
+/// reply, and at most thirty-two may come between two lines the person types, however many
+/// replies lie between them. The calls of a turn past either limit are not passed on: each is
+/// answered here with an error that says which limit it was and tells the model to stop and
+/// speak. If it calls tools again all the same, those calls are answered likewise and the
+/// model is not asked again until a line or a notice arrives. A turn that stops for calls and
+/// made none is a turn that is over.
 ///
 /// The conversation is kept whole and sent in full with every request. Nothing shortens it,
 /// so a session that goes on long enough ends when the model no longer takes its length.
@@ -177,7 +194,9 @@ impl Provider for TextProvider {
                 unanswered: false,
                 open_calls: Vec::new(),
                 halted: false,
-                tool_turns: 0,
+                tool_turns_in_a_row: 0,
+                tool_turns_since_a_line: 0,
+                told_to_stop: false,
                 inputs: received,
                 events: emitted,
             }
@@ -214,8 +233,8 @@ struct Conversation {
     tools: Vec<ToolSpec>,
     max_output_tokens: u32,
     retry: RetryPolicy,
-    /// Everything sent and received so far. It changes only at its end: it grows there, and a
-    /// message that was refused is taken off again.
+    /// Everything sent and received so far. It changes only at its end: it grows there, and
+    /// the messages of a request that was refused are taken off again.
     history: Vec<Message>,
     /// The content of the user message that the next request adds to the history.
     pending: Vec<Block>,
@@ -226,8 +245,13 @@ struct Conversation {
     /// An interrupt arrived while calls were open, so their results alone do not make the
     /// model carry on.
     halted: bool,
+    /// How many turns have ended in calls one after another.
+    tool_turns_in_a_row: u32,
     /// How many turns have ended in calls since the person last typed a line.
-    tool_turns: u32,
+    tool_turns_since_a_line: u32,
+    /// The calls of the last turn were answered with a limit, and the model was asked for its
+    /// sentence. Until it has ended a turn without calls, it is not asked like that again.
+    told_to_stop: bool,
     inputs: mpsc::Receiver<Input>,
     events: mpsc::Sender<Result<Event, LiveError>>,
 }
@@ -291,7 +315,7 @@ impl Conversation {
             let delay = self.retry.delay(retries, &error);
             retries += 1;
             if retries == 2 {
-                self.say(RETRYING).await?;
+                self.say(RETRYING, true).await?;
             }
             if self.wait(delay).await? {
                 return Ok(());
@@ -347,6 +371,9 @@ impl Conversation {
         let mut turn = Message::assistant();
         let mut calls = Vec::new();
         let mut speaking = false;
+        // A call arrived since the model last spoke. The utterance before it is left open, so
+        // that a reply which then fails or is refused still takes it back.
+        let mut called = false;
         loop {
             let item = tokio::select! {
                 biased;
@@ -382,6 +409,9 @@ impl Conversation {
             turn.absorb(&item);
             match item {
                 StreamItem::TextDelta(text) => {
+                    if mem::take(&mut called) {
+                        self.stop_speaking(&mut speaking, false).await?;
+                    }
                     if !speaking {
                         speaking = true;
                         self.emit(Event::SpeechStarted).await?;
@@ -394,13 +424,19 @@ impl Conversation {
                     .await?;
                 }
                 StreamItem::ToolCall(call) => {
-                    self.stop_speaking(&mut speaking, false).await?;
+                    called = true;
                     calls.push(call);
                 }
                 StreamItem::Opaque(_) => {}
                 StreamItem::Finish { stop_reason, .. } => {
-                    // What was said of a reply that ends refused is taken back.
+                    // What was said of a reply that ends refused is taken back. One that said
+                    // nothing is taken back all the same, as an utterance without words, so
+                    // that the sentence about it never reads on from an earlier turn.
                     let refused = stop_reason == StopReason::Refusal;
+                    if refused && !speaking {
+                        speaking = true;
+                        self.emit(Event::SpeechStarted).await?;
+                    }
                     self.stop_speaking(&mut speaking, refused).await?;
                     release(stream);
                     self.conclude(turn, calls, stop_reason).await?;
@@ -420,29 +456,40 @@ impl Conversation {
         match stop_reason {
             StopReason::Refusal => {
                 // The refused turn produced no opaque block that is kept, so nothing is bound
-                // to the message it answered. Results of calls stay: the turn before needs them.
-                self.history.pop_if(|last| {
-                    last.role == Role::User
-                        && !last
-                            .content
-                            .iter()
-                            .any(|block| matches!(block, Block::ToolResult { .. }))
-                });
-                self.say(REFUSED).await
+                // to the messages it answered. The adapter sends messages of one role that
+                // follow each other as one, so all of them were refused together, and one
+                // left behind would be refused again with every later request. Results of
+                // calls stay: the turn before needs them.
+                while self
+                    .history
+                    .pop_if(|last| last.role == Role::User && !holds_results(last))
+                    .is_some()
+                {}
+                self.tool_turns_in_a_row = 0;
+                self.told_to_stop = false;
+                self.say(REFUSED, false).await
             }
-            StopReason::ToolUse => {
+            StopReason::ToolUse if !calls.is_empty() => {
                 self.keep(turn);
-                self.tool_turns += 1;
-                if self.tool_turns > MAX_TOOL_TURNS {
+                self.tool_turns_in_a_row = self.tool_turns_in_a_row.saturating_add(1);
+                self.tool_turns_since_a_line = self.tool_turns_since_a_line.saturating_add(1);
+                let limit = if self.tool_turns_in_a_row > MAX_TOOL_TURNS_IN_A_ROW {
+                    Some(too_many_in_a_row())
+                } else if self.tool_turns_since_a_line > MAX_TOOL_TURNS_SINCE_A_LINE {
+                    Some(too_many_since_a_line())
+                } else {
+                    None
+                };
+                if let Some(limit) = limit {
                     self.pending
                         .extend(calls.into_iter().map(|call| Block::ToolResult {
                             call_id: call.id,
-                            content: TOO_MANY_TOOL_TURNS.to_owned(),
+                            content: limit.clone(),
                             is_error: true,
                         }));
                     // Told for the first time, the model is asked for its sentence. Told before
                     // and calling again, it is left until something new arrives to answer.
-                    if self.tool_turns == MAX_TOOL_TURNS + 1 {
+                    if !mem::replace(&mut self.told_to_stop, true) {
                         self.unanswered = true;
                     }
                     return Ok(());
@@ -458,9 +505,16 @@ impl Conversation {
                 }
                 Ok(())
             }
-            // The turn is unfinished or simply over. Its calls, if it made any, do not run.
-            StopReason::EndTurn | StopReason::MaxTokens | StopReason::Other(_) => {
+            // The turn is unfinished or simply over. Its calls, if it made any, do not run. A
+            // turn that stopped for calls and made none is over as well: asking the model to
+            // carry on would send it a conversation that ends in its own words.
+            StopReason::ToolUse
+            | StopReason::EndTurn
+            | StopReason::MaxTokens
+            | StopReason::Other(_) => {
                 self.keep(turn);
+                self.tool_turns_in_a_row = 0;
+                self.told_to_stop = false;
                 Ok(())
             }
         }
@@ -481,7 +535,9 @@ impl Conversation {
                 .await?;
                 self.pending.push(Block::Text(line));
                 self.unanswered = true;
-                self.tool_turns = 0;
+                self.tool_turns_in_a_row = 0;
+                self.tool_turns_since_a_line = 0;
+                self.told_to_stop = false;
             }
             Input::Notice(text) => {
                 if is_blank(&text) {
@@ -542,8 +598,9 @@ impl Conversation {
     }
 
     /// Speaks a fixed sentence of the provider's own, as one whole utterance. It is no part of
-    /// the conversation.
-    async fn say(&self, sentence: &str) -> Result<(), Gone> {
+    /// the conversation. One said `in_passing` ends as interrupted, which tells whoever shows
+    /// or speaks it that what the model says next does not read on from it.
+    async fn say(&self, sentence: &str, in_passing: bool) -> Result<(), Gone> {
         self.emit(Event::SpeechStarted).await?;
         self.emit(Event::Transcript {
             speaker: Speaker::Model,
@@ -551,7 +608,7 @@ impl Conversation {
             is_final: false,
         })
         .await?;
-        self.stop_speaking(&mut true, false).await
+        self.stop_speaking(&mut true, in_passing).await
     }
 
     async fn stop_speaking(&self, speaking: &mut bool, interrupted: bool) -> Result<(), Gone> {
@@ -583,4 +640,28 @@ fn cuts_off(input: &Input) -> bool {
 
 fn is_blank(text: &str) -> bool {
     text.trim().is_empty()
+}
+
+fn holds_results(message: &Message) -> bool {
+    message
+        .content
+        .iter()
+        .any(|block| matches!(block, Block::ToolResult { .. }))
+}
+
+/// What every call of a turn past [`MAX_TOOL_TURNS_IN_A_ROW`] is answered with.
+fn too_many_in_a_row() -> String {
+    format!(
+        "This call was not carried out. You have called tools for {MAX_TOOL_TURNS_IN_A_ROW} \
+         turns in a row without finishing a reply, which is the most allowed. {STOP_AND_SPEAK}"
+    )
+}
+
+/// What every call of a turn past [`MAX_TOOL_TURNS_SINCE_A_LINE`] is answered with.
+fn too_many_since_a_line() -> String {
+    format!(
+        "This call was not carried out. You have called tools in \
+         {MAX_TOOL_TURNS_SINCE_A_LINE} turns since the person last spoke, which is the most \
+         allowed. {STOP_AND_SPEAK} Tools work again once the person has spoken."
+    )
 }

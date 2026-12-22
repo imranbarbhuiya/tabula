@@ -151,6 +151,14 @@ export function snapshot(page) {
   return page.evaluate(() => ({
     viewport: [innerWidth, innerHeight],
     stage: (({ width, height }) => [width, height])(document.querySelector("#stage").getBoundingClientRect()),
+    stageRect: (({ left, top, width, height }) => [left, top, width, height])(
+      document.querySelector("#stage").getBoundingClientRect(),
+    ),
+    inputRect: (({ left, top, width, height }) => [left, top, width, height])(
+      document.getElementById("text-line")?.getBoundingClientRect() ?? {},
+    ),
+    textLine: document.documentElement.dataset.textLine ?? null,
+    standing: ((element) => (element.hidden ? null : element.textContent))(document.getElementById("standing")),
     revision: Number(document.documentElement.dataset.revision),
     connected: document.documentElement.dataset.connected,
     surfaces: [...document.querySelectorAll("#stage > .surface")]
@@ -268,6 +276,38 @@ export function documentState(frame) {
   }));
 }
 
+/**
+ * Whether the stage is where it belongs in the viewport, as the outcome of a check. Every
+ * surface is placed in fractions of the stage, so a stage in the wrong place puts all of them
+ * there without any of them being wrong against it.
+ *
+ * With the text input on the page, the stage starts at the top-left corner, is as wide as the
+ * viewport, and ends above the input by the gap the input keeps from the bottom edge. Without
+ * it, the stage is the viewport.
+ *
+ * @param {Awaited<ReturnType<typeof snapshot>>} state
+ */
+export function stagePlacement(state) {
+  const [width, height] = state.viewport;
+  const [, top, , inputHeight] = state.inputRect;
+  const band = state.hasInput ? height - top + (height - (top + inputHeight)) : 0;
+  const wanted = [0, 0, width, height - band];
+  const clear = !state.hasInput || state.stageRect[1] + state.stageRect[3] <= top + 1;
+  // The stage's rule is switched by what the root says, so the two have to agree.
+  const flagged = (state.textLine === "true") === state.hasInput;
+  return {
+    ok: sameRect(state.stageRect, wanted) && clear && flagged,
+    expected: state.hasInput
+      ? `stage at ${rounded(wanted)}, ending at or above the top of the input, and the root saying the text line is there`
+      : `stage at ${rounded(wanted)}, the whole viewport, and the root not saying the text line is there`,
+    seen: [
+      `stage at ${rounded(state.stageRect)}`,
+      state.hasInput ? `input from y=${rounded([top])} to y=${rounded([top + inputHeight])}` : "no input",
+      `root data-text-line=${state.textLine}`,
+    ].join("; "),
+  };
+}
+
 export function near(a, b, tolerance = 1) {
   return Math.abs(a - b) <= tolerance;
 }
@@ -298,6 +338,12 @@ export function web(id, html, { streaming = false, placement = { kind: "fullscre
 export class Scripted {
   /** The revision the page was last brought to. */
   revision = 0;
+  /**
+   * Every message the page has sent, in order.
+   *
+   * @type {object[]}
+   */
+  received = [];
   #socket = null;
 
   /**
@@ -311,6 +357,7 @@ export class Scripted {
     await prepare?.(page);
     await page.routeWebSocket(/\/ws$/, (socket) => {
       scripted.#socket = socket;
+      socket.onMessage((message) => scripted.received.push(JSON.parse(String(message))));
       socket.send(JSON.stringify({ type: "hello", text_mode: textMode, max_message_bytes: 65536 }));
     });
     await page.goto(url);
@@ -321,6 +368,17 @@ export class Scripted {
 
   #say(message) {
     this.#socket.send(JSON.stringify(message));
+  }
+
+  /** Sends a message that is neither a scene nor ops, such as a caption. */
+  tell(message) {
+    this.#say(message);
+  }
+
+  /** The size of the stage as the page last told it, as "WIDTHxHEIGHT", or null if it never has. */
+  toldStage() {
+    const last = this.received.findLast((message) => message.type === "stage");
+    return last ? `${last.width}x${last.height}` : null;
   }
 
   /** Sends a whole scene and waits until the page shows it. */

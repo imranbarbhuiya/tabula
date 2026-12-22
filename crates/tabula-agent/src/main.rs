@@ -7,15 +7,15 @@
 //! ```
 //!
 //! Open the printed URL in a browser and type a request. Ctrl-C stops it. If the session with
-//! the front model fails for good, the page says so and keeps showing the last screen until
-//! then.
+//! the front model fails for good, the page says so in a message that stays, takes the input
+//! away and keeps showing the last screen until then.
 
 mod cli;
 
 use std::error::Error;
 use std::process::ExitCode;
 
-use tabula_agent::{Runtime, TextProvider, Writer, serve, session_config};
+use tabula_agent::{Runtime, TextProvider, Trouble, Writer, serve, session_config};
 use tabula_live::Provider;
 use tabula_model::claude::{Effort, PromptCache};
 use tabula_model::{ClaudeModel, ModelError};
@@ -78,7 +78,13 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
     let mut shell = Shell::bind(options.listen, ShellConfig { text_mode: true }).await?;
     let lines = shell.lines.take().ok_or("the shell is in text mode")?;
     let session = TextProvider::new(front).connect(session_config()).await?;
-    let runtime = Runtime::new(session, shell.handle.clone(), lines, Writer::new(writer));
+    let runtime = Runtime::new(session, shell.handle.clone(), lines, Writer::new(writer))
+        .on_trouble(|trouble| {
+            eprintln!("tabula: {trouble}");
+            if matches!(trouble, Trouble::SessionFailed { .. }) {
+                eprintln!("tabula: the page keeps showing the last screen until this is stopped");
+            }
+        });
     println!(
         "Tabula is listening. Open {} in a browser and type to talk. Ctrl-C stops it.",
         shell.url()

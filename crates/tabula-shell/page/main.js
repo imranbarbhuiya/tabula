@@ -1,4 +1,4 @@
-import { Captions } from "./captions.js";
+import { Captions, Standing } from "./captions.js";
 import { Connection } from "./connection.js";
 import { Stage } from "./stage.js";
 import { TextLine } from "./text-line.js";
@@ -15,11 +15,25 @@ function element(id) {
 
 const state = document.documentElement.dataset;
 const captions = new Captions(element("captions"));
+const standing = new Standing(element("standing"));
 const textLine = new TextLine(element("overlay"), (line) => connection.send({ type: "text", line }));
-const stage = new Stage(element("stage"), () => {
+const stageArea = element("stage");
+const stage = new Stage(stageArea, () => {
   if (textLine.focus()) return;
   if (document.activeElement instanceof HTMLIFrameElement) document.activeElement.blur();
 });
+
+/** The size of the stage as the server was last told it on this connection. */
+let reported = "";
+
+/** Tells the server the size of the stage, unless that is what it was told last. */
+function reportStage() {
+  const { width, height } = stageArea.getBoundingClientRect();
+  const size = { width: Math.round(width), height: Math.round(height) };
+  const told = `${size.width}x${size.height}`;
+  if (told === reported || size.width < 1 || size.height < 1) return;
+  if (connection.send({ type: "stage", ...size }) === "sent") reported = told;
+}
 
 const socketUrl = new URL("/ws", location.href);
 socketUrl.protocol = location.protocol === "https:" ? "wss:" : "ws:";
@@ -29,7 +43,19 @@ const connection = new Connection(
   (message) => {
     switch (message.type) {
       case "hello":
+        // A new connection may be to a server that was started again, so nothing of the last
+        // one stands, and this one has not been told the stage.
+        standing.show(null);
         textLine.toggle(message.text_mode);
+        reported = "";
+        reportStage();
+        break;
+      case "text_mode":
+        textLine.toggle(message.on);
+        reportStage();
+        break;
+      case "standing":
+        standing.show(message.text);
         break;
       case "scene":
         stage.reset(message.epoch, message.scene);
@@ -53,3 +79,5 @@ const connection = new Connection(
     state.connected = String(connected);
   },
 );
+
+new ResizeObserver(reportStage).observe(stageArea);

@@ -1,7 +1,7 @@
 // Checks whose scene is played by this script: the page and its frames come from the real
 // server, and the socket ends here, so each check says exactly what the page is told and when.
 import { Demo } from "./demo.mjs";
-import { ELSEWHERE } from "./harness.mjs";
+import { ELSEWHERE, until } from "./harness.mjs";
 import {
   animationFrames,
   documentState,
@@ -12,6 +12,7 @@ import {
   Scripted,
   shownFrame,
   snapshot,
+  stagePlacement,
   web,
 } from "./shell.mjs";
 
@@ -99,6 +100,7 @@ export async function scripted({ context, report, binary, shot }) {
         color: getComputedStyle(document.querySelector("h1")).color,
         mode: document.compatMode,
       }));
+      report.check("with text mode off the stage is the whole viewport", stagePlacement(state));
       report.check("a bare html fragment is readable on the dark stage and renders in standards mode", {
         ok: style.color === "rgb(255, 255, 255)" && style.mode === "CSS1Compat",
         expected: { color: "rgb(255, 255, 255)", mode: "CSS1Compat" },
@@ -106,6 +108,73 @@ export async function scripted({ context, report, binary, shot }) {
       });
       await shot(quiet.page, "20-text-mode-off");
       await quiet.page.close();
+    }
+
+    // --- what stands beside the scene ---------------------------------------------------------
+    {
+      const s = await open({ textMode: true });
+      await s.scene(1, [web("note", "<h1>a note</h1>")]);
+      const sized = (state) => state.stage.map(Math.round).join("x");
+      const before = await snapshot(s.page);
+      await report.attempt(
+        "the page tells the server the size of its stage once it is greeted",
+        `a stage message of ${sized(before)}, less tall than the viewport because of the input`,
+        async () => {
+          const told = await until("the page to say how large its stage is", () => s.toldStage() ?? undefined);
+          return {
+            ok: told === sized(before) && before.stage[1] < before.viewport[1] && stagePlacement(before).ok,
+            seen: `told ${told}, with the stage at ${sized(before)} in a viewport of ${before.viewport.join("x")}`,
+          };
+        },
+      );
+
+      const said = "Nobody is listening.";
+      s.tell({ type: "caption", speaker: "model", text: "This will fade.", is_final: true });
+      s.tell({ type: "standing", text: said });
+      s.tell({ type: "text_mode", on: false });
+      await report.attempt(
+        "when text mode ends the input goes, the stage takes the whole viewport, and the server is told its new size",
+        "no input, the stage at the viewport's size, and a stage message of that size",
+        async () => {
+          await s.page.waitForFunction(() => document.getElementById("text-line") === null);
+          const state = await snapshot(s.page);
+          const placement = stagePlacement(state);
+          const told = await until("the page to say that its stage has grown", () =>
+            s.toldStage() === sized(before) ? undefined : s.toldStage(),
+          );
+          return {
+            ok: !state.hasInput && placement.ok && told === state.viewport.join("x"),
+            seen: `input present: ${state.hasInput}; ${placement.seen}; told ${told}`,
+          };
+        },
+      );
+      await report.attempt(
+        "a standing message is still there, unfaded, when a caption shown with it has faded and gone",
+        `"${said}" at full opacity with no caption left`,
+        async () => {
+          const together = await snapshot(s.page);
+          await shot(s.page, "20b-standing-message");
+          await s.page.waitForFunction(() => document.querySelectorAll("#captions .caption").length === 0);
+          const state = await snapshot(s.page);
+          const opacity = await s.page.evaluate(() => getComputedStyle(document.getElementById("standing")).opacity);
+          return {
+            ok:
+              together.standing === said &&
+              together.captions.length === 1 &&
+              state.standing === said &&
+              state.captions.length === 0 &&
+              opacity === "1",
+            seen: `with the caption: "${together.standing}" beside ${together.captions.length} caption; after it faded: "${state.standing}" at opacity ${opacity} beside ${state.captions.length} captions`,
+          };
+        },
+      );
+      s.tell({ type: "standing", text: null });
+      await report.attempt("a standing message of null takes the message away", "no standing message", async () => {
+        await s.page.waitForFunction(() => document.getElementById("standing").hidden);
+        const state = await snapshot(s.page);
+        return { ok: state.standing === null, seen: `standing message: ${JSON.stringify(state.standing)}` };
+      });
+      await s.page.close();
     }
 
     // What the document comes to when it is given whole, to compare the piecewise ones with.

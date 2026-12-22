@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use serde_json::json;
 use tabula_scene::{Content, Op, Patch, Placement, Region, Revision, Scene, Surface, SurfaceId};
-use tabula_shell::{Caption, ClientMessage, ServerMessage, Speaker};
+use tabula_shell::{Caption, ClientMessage, ServerMessage, Speaker, StageSize};
 
 fn id(name: &str) -> SurfaceId {
     SurfaceId::new(name).unwrap()
@@ -190,6 +190,60 @@ fn a_caption_round_trips_through_its_pinned_json_form() {
 }
 
 #[test]
+fn a_standing_message_round_trips_through_its_pinned_json_form() {
+    assert_pinned(
+        &ServerMessage::Standing {
+            text: Some("I can't answer until I am started again.".to_owned()),
+        },
+        r#"{
+  "type": "standing",
+  "text": "I can't answer until I am started again."
+}"#,
+    );
+    assert_pinned(
+        &ServerMessage::Standing { text: None },
+        r#"{
+  "type": "standing",
+  "text": null
+}"#,
+    );
+}
+
+#[test]
+fn the_end_of_text_mode_round_trips_through_its_pinned_json_form() {
+    assert_pinned(
+        &ServerMessage::TextMode { on: false },
+        r#"{
+  "type": "text_mode",
+  "on": false
+}"#,
+    );
+}
+
+#[test]
+fn a_stage_size_round_trips_through_its_pinned_json_form() {
+    const PINNED: &str = r#"{
+  "type": "stage",
+  "width": 1280,
+  "height": 633
+}"#;
+    let message = ClientMessage::Stage(StageSize {
+        width: 1280,
+        height: 633,
+    });
+
+    assert_eq!(serde_json::to_string_pretty(&message).unwrap(), PINNED);
+    assert_eq!(
+        serde_json::from_str::<ClientMessage>(PINNED).unwrap(),
+        message
+    );
+    let ClientMessage::Stage(size) = message else {
+        unreachable!()
+    };
+    assert!((size.aspect() - 1280.0 / 633.0).abs() < 1e-12);
+}
+
+#[test]
 fn a_text_line_round_trips_through_its_pinned_json_form() {
     const PINNED: &str = r#"{
   "type": "text",
@@ -260,4 +314,32 @@ fn messages_reject_unknown_tags_and_fields() {
             .contains("unknown field")
     );
     assert!(error_of::<ClientMessage>(json!({"type": "text"})).contains("missing field"));
+
+    assert!(error_of::<ServerMessage<'_>>(json!({"type": "standing"})).contains("missing field"));
+    assert!(
+        error_of::<ServerMessage<'_>>(json!({"type": "standing", "text": null, "level": "error"}))
+            .contains("unknown field")
+    );
+    assert!(
+        error_of::<ServerMessage<'_>>(json!({"type": "text_mode", "on": "no"}))
+            .contains("invalid type")
+    );
+    assert!(
+        error_of::<ClientMessage>(json!({"type": "stage", "width": 1280}))
+            .contains("missing field")
+    );
+    assert!(
+        error_of::<ClientMessage>(json!({"type": "stage", "width": 1280, "height": 632.5}))
+            .contains("invalid type")
+    );
+    assert!(
+        error_of::<ClientMessage>(json!({"type": "stage", "width": -1, "height": 720}))
+            .contains("invalid value")
+    );
+    assert!(
+        error_of::<ClientMessage>(
+            json!({"type": "stage", "width": 1280, "height": 720, "scale": 2})
+        )
+        .contains("unknown field")
+    );
 }

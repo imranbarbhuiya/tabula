@@ -8,9 +8,9 @@
 //!
 //! Open the printed URL and type anything. The first line is answered with a tea guide that is
 //! written onto the screen as you watch, the second with a timer beside it. The script holds
-//! no more than that, so a third line fails the session: the page says so and keeps showing
-//! the screen. Ctrl-C stops the example. The address defaults to a free port on the loopback
-//! interface.
+//! no more than that, so a third line fails the session: the page says so in a message that
+//! stays, takes the input away and keeps showing the screen. Ctrl-C stops the example. The
+//! address defaults to a free port on the loopback interface.
 
 use std::error::Error;
 use std::net::SocketAddr;
@@ -110,12 +110,23 @@ struct CannedWriter;
 
 impl Model for CannedWriter {
     fn stream(&self, request: Request) -> ModelFuture<'_> {
-        let asks_for_a_timer = request.messages.iter().any(|message| {
-            message
-                .content
-                .iter()
-                .any(|block| matches!(block, Block::Text(text) if text.contains("timer")))
-        });
+        let asked: Vec<&str> = request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                Block::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let asks_for_a_timer = asked.iter().any(|text| text.contains("timer"));
+        // What each writer is told of its surface's place and shape, for whoever checks that
+        // it is the shape of the page that is open.
+        for line in asked.iter().flat_map(|text| text.lines()) {
+            if let Some(place) = line.strip_prefix("Where it sits: ") {
+                println!("writer: {place}");
+            }
+        }
         // The guide comes in a code fence, as a model's document sometimes does although it
         // was asked not to.
         let reply = if asks_for_a_timer {
@@ -226,7 +237,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         shell.handle.clone(),
         lines,
         Writer::new(CannedWriter),
-    );
+    )
+    .on_trouble(|trouble| eprintln!("canned: {trouble}"));
     println!("shell: {}", shell.url());
 
     serve(runtime, shell, async {

@@ -1,4 +1,7 @@
-/** The single-line input of text mode. It exists only while the server asks for it. */
+/**
+ * The single-line input of text mode. It exists only while the server asks for it, and says
+ * so on the root element, where the stage's rule finds it.
+ */
 export class TextLine {
   /** @type {HTMLInputElement | null} */
   #input = null;
@@ -17,6 +20,7 @@ export class TextLine {
   /** @param {boolean} enabled */
   toggle(enabled) {
     if (enabled === (this.#input !== null)) return;
+    document.documentElement.dataset.textLine = String(enabled);
     if (!enabled) {
       this.#input?.remove();
       this.#input = null;

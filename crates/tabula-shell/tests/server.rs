@@ -5,7 +5,7 @@ use futures_util::{SinkExt, StreamExt};
 use tabula_scene::{
     Content, Op, OpError, Patch, PatchError, Placement, Region, Revision, Scene, Surface, SurfaceId,
 };
-use tabula_shell::{Caption, ServerMessage, Shell, ShellConfig, ShellHandle, Speaker};
+use tabula_shell::{Caption, ServerMessage, Shell, ShellConfig, ShellHandle, Speaker, StageSize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -97,6 +97,11 @@ struct Page {
     /// How many of the scenes received replaced what the page held.
     scenes_taken: usize,
     captions: Vec<Caption>,
+    /// Every standing message the page was sent, the last being the one it shows.
+    standing: Vec<Option<String>>,
+    /// Every time the page was told after its greeting whether text mode is on, with how many
+    /// scenes it had received by then.
+    told_text_mode: Vec<(usize, bool)>,
 }
 
 impl Page {
@@ -112,6 +117,8 @@ impl Page {
             scenes_received: 0,
             scenes_taken: 0,
             captions: Vec::new(),
+            standing: Vec::new(),
+            told_text_mode: Vec::new(),
         };
         page.step().await;
         assert_eq!(
@@ -155,6 +162,18 @@ impl Page {
                 assert_eq!(self.scene.apply(&patch), Ok(revision));
             }
             ServerMessage::Caption(caption) => self.captions.push(caption),
+            ServerMessage::Standing { text } => self.standing.push(text),
+            ServerMessage::TextMode { on } => {
+                self.text_mode = on;
+                self.told_text_mode.push((self.scenes_received, on));
+            }
+        }
+    }
+
+    /// Takes messages in until `met` holds for what the page has been sent.
+    async fn until(&mut self, met: impl Fn(&Self) -> bool) {
+        while !met(self) {
+            self.step().await;
         }
     }
 
@@ -631,6 +650,202 @@ async fn captions_reach_every_connected_page() {
         }
         assert_eq!(page.captions, captions);
     }
+}
+
+fn standing(text: &str) -> Option<String> {
+    Some(text.to_owned())
+}
+
+#[tokio::test]
+async fn a_standing_message_reaches_every_page_and_those_that_connect_later() {
+    let shell = shell(false).await;
+    let mut runtime = Runtime::new(&shell);
+    let mut early = Page::connect(shell.local_addr()).await;
+
+    shell.handle.standing(standing("Nobody is listening."));
+    runtime.apply(vec![Op::Open {
+        surface: web_surface("notes", "<p>after the message</p>"),
+    }]);
+    early.reach(runtime.scene.revision()).await;
+    assert_eq!(early.standing, [standing("Nobody is listening.")]);
+
+    // A page that was not there when it was said is shown it all the same.
+    let mut late = Page::connect(shell.local_addr()).await;
+    late.until(|page| !page.standing.is_empty()).await;
+    assert_eq!(late.standing, [standing("Nobody is listening.")]);
+    assert_eq!(late.scene, runtime.scene);
+
+    // The next one replaces it, and none at all takes it away, for later pages as well.
+    shell.handle.standing(standing("Still nobody."));
+    shell.handle.standing(None);
+    for page in [&mut early, &mut late] {
+        page.until(|page| page.standing.last() == Some(&None)).await;
+    }
+    assert_eq!(
+        early.standing,
+        [
+            standing("Nobody is listening."),
+            standing("Still nobody."),
+            None
+        ]
+    );
+    let mut later = Page::connect(shell.local_addr()).await;
+    later.until(|page| !page.standing.is_empty()).await;
+    assert_eq!(later.standing, [None]);
+}
+
+#[tokio::test]
+async fn a_page_that_falls_behind_is_sent_the_standing_message_again() {
+    let shell = shell(false).await;
+    let mut runtime = Runtime::new(&shell);
+    let mut page = Page::connect(shell.local_addr()).await;
+
+    runtime.apply(vec![Op::Open {
+        surface: streaming_surface("notes", ""),
+    }]);
+    shell.handle.standing(standing("Nobody is listening."));
+    // Nothing yields here, so the message is among what the page's connection misses.
+    for _ in 0..3000 {
+        runtime.apply(vec![append("notes", "<i>.</i>")]);
+    }
+
+    page.reach(runtime.scene.revision()).await;
+    page.until(|page| !page.standing.is_empty()).await;
+    assert_eq!(page.scenes_received, 2, "the page was started again");
+    assert_eq!(page.standing, [standing("Nobody is listening.")]);
+}
+
+#[tokio::test]
+async fn text_mode_ends_on_every_page_once_no_one_reads_the_lines() {
+    let mut shell = shell(true).await;
+    let lines = shell.lines.take().unwrap();
+    let mut page = Page::connect(shell.local_addr()).await;
+    assert!(page.text_mode);
+
+    drop(lines);
+
+    page.until(|page| !page.text_mode).await;
+    let late = Page::connect(shell.local_addr()).await;
+    assert!(
+        !late.text_mode,
+        "a page that connects now is not offered an input"
+    );
+
+    // A line that was on its way when text mode ended costs the page nothing.
+    page.send(r#"{"type":"text","line":"anyone there?"}"#).await;
+    let last_words = Caption {
+        speaker: Speaker::Model,
+        text: "No one.".to_owned(),
+        is_final: true,
+    };
+    shell.handle.caption(last_words.clone());
+    page.until(|page| !page.captions.is_empty()).await;
+    assert_eq!(page.captions, [last_words]);
+}
+
+#[tokio::test]
+async fn a_page_that_falls_behind_still_learns_that_text_mode_ended() {
+    let mut shell = shell(true).await;
+    let lines = shell.lines.take().unwrap();
+    let mut runtime = Runtime::new(&shell);
+    let mut page = Page::connect(shell.local_addr()).await;
+    runtime.apply(vec![Op::Open {
+        surface: streaming_surface("notes", ""),
+    }]);
+    page.reach(runtime.scene.revision()).await;
+
+    // The server tells its pages on a task of its own. Once another page has been told, it
+    // has done so.
+    let mut witness = Page::connect(shell.local_addr()).await;
+    drop(lines);
+    witness.until(|page| !page.text_mode).await;
+    // Nothing yields here, so the page's connection falls behind and is started again.
+    for _ in 0..3000 {
+        runtime.apply(vec![append("notes", "<i>.</i>")]);
+    }
+
+    page.reach(runtime.scene.revision()).await;
+    page.until(|page| page.told_text_mode.contains(&(2, false)))
+        .await;
+    assert!(!page.text_mode);
+}
+
+#[tokio::test]
+async fn the_stage_is_as_large_as_a_page_last_said() {
+    let shell = shell(false).await;
+    let addr = shell.local_addr();
+    assert_eq!(shell.handle.stage_size(), None);
+    let reported = |size: StageSize| {
+        let handle = shell.handle.clone();
+        async move {
+            timeout(PATIENCE, async {
+                while handle.stage_size() != Some(size) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the stage never became {size:?}"));
+        }
+    };
+
+    // A page says how large its stage is whether or not text mode is on.
+    let mut television = Page::connect(addr).await;
+    television
+        .send(r#"{"type":"stage","width":1920,"height":1080}"#)
+        .await;
+    reported(StageSize {
+        width: 1920,
+        height: 1080,
+    })
+    .await;
+
+    // With several pages, the one that said last is believed, and is still once it has left.
+    let mut window = Page::connect(addr).await;
+    window
+        .send(r#"{"type":"stage","width":1280,"height":633}"#)
+        .await;
+    let small = StageSize {
+        width: 1280,
+        height: 633,
+    };
+    reported(small).await;
+    window.socket.close(None).await.unwrap();
+    window.ended().await;
+    assert_eq!(shell.handle.stage_size(), Some(small));
+
+    // A stage of no size is no stage, and the last one that was said stands.
+    television
+        .send(r#"{"type":"stage","width":1920,"height":0}"#)
+        .await;
+    assert_eq!(
+        television.closed().await,
+        (
+            CloseCode::Policy,
+            "a stage is at least a pixel each way".to_owned()
+        )
+    );
+    assert_eq!(shell.handle.stage_size(), Some(small));
+}
+
+#[tokio::test]
+async fn the_band_of_the_text_line_is_switched_by_an_attribute_the_page_sets() {
+    let shell = shell(true).await;
+    let addr = shell.local_addr();
+
+    let (_, _, css) = get(addr, "/shell.css").await;
+    assert!(
+        css.contains(r#":root[data-text-line="true"] #stage {"#),
+        "{css}"
+    );
+    assert!(
+        !css.contains(":has("),
+        "an engine without :has() would silently lay the stage under the input"
+    );
+    let (_, _, text_line) = get(addr, "/text-line.js").await;
+    assert!(
+        text_line.contains("document.documentElement.dataset.textLine = String(enabled);"),
+        "{text_line}"
+    );
 }
 
 #[tokio::test]

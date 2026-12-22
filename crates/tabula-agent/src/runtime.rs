@@ -1,15 +1,17 @@
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::future;
 
 use serde_json::{Value, json};
-use tabula_live::{Event, Input, LiveError, Session, Speaker};
+use tabula_live::{Event, Input, LiveError, Session};
 use tabula_scene::{Content, Op, OpError, Patch, PatchError, Scene, Surface, SurfaceId};
-use tabula_shell::{Caption, ShellHandle};
+use tabula_shell::ShellHandle;
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 
 use crate::captions::Captions;
 use crate::tools::{self, Command, MAX_BRIEF_CHARS, MAX_LOOK_CHARS, MAX_SURFACES, Mode};
+use crate::with_causes;
 use crate::writer::{Chunk, Commission, Failure, Outcome, Writer};
 
 /// How many inputs may wait for the session before typed lines are left with the shell, which
@@ -20,8 +22,9 @@ const MAX_WAITING_INPUTS: usize = 64;
 /// ahead of the screen waits for room here, and reads no more of its response until it has it.
 const CHUNK_CAPACITY: usize = 32;
 
-/// The most that the changes kept for one document may come to, in characters: two of the
-/// longest a call can ask for.
+/// The most that the changes to one document may come to, in characters: two of the longest a
+/// call can ask for. It bounds both the changes kept for a document and the changes one
+/// writer is asked to make to it.
 const MAX_KEPT_CHANGE_CHARS: usize = 2 * MAX_BRIEF_CHARS;
 
 /// What joins a change to what was asked for before it.
@@ -44,6 +47,44 @@ pub enum RuntimeError {
     Session(#[source] LiveError),
 }
 
+/// Something that went wrong, told in full to whoever runs the system and to no one else. The
+/// person and the models are told what they need in words of the runtime's own, and a
+/// provider's words can be long and are nothing to read out.
+///
+/// The runtime writes nowhere by itself. What it has to tell goes to the function given to
+/// [`Runtime::on_trouble`], and is dropped when none was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Trouble {
+    /// A surface's document could not be written.
+    WritingFailed { surface: SurfaceId, detail: String },
+    /// The session with the front model failed, which ends the runtime. `detail` is the
+    /// failure with everything that led to it. [`Runtime::run`] returns the failure as well,
+    /// but someone who waits to stop the system only learns of it here.
+    SessionFailed { detail: String },
+}
+
+impl fmt::Display for Trouble {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WritingFailed { surface, detail } => write!(
+                f,
+                "writing the document of surface `{surface}` failed: {detail}"
+            ),
+            Self::SessionFailed { detail } => f.write_str(detail),
+        }
+    }
+}
+
+/// Where the runtime's troubles go.
+struct Tell(Box<dyn Fn(Trouble) + Send + Sync>);
+
+impl fmt::Debug for Tell {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tell").finish_non_exhaustive()
+    }
+}
+
 /// The agent runtime: it owns the scene, and everything that changes the scene goes through it.
 ///
 /// It passes typed lines to the live session, shows transcripts as captions, and carries out
@@ -55,6 +96,9 @@ pub enum RuntimeError {
 /// A document that fails never stays open. One that was to replace a complete document leaves
 /// that document on screen, or puts it back if the new one had started to arrive. One that
 /// was a surface's first becomes a short note saying that it could not be written.
+///
+/// A writer is told the shape of the screen as a page last reported it to the shell, and a
+/// screen of 16:9 until one has.
 ///
 /// Every patch is written against the scene's current revision and applied by the one task
 /// that runs [`Runtime::run`], so none is ever stale.
@@ -75,6 +119,7 @@ pub struct Runtime {
     chunks: mpsc::Receiver<Chunk>,
     chunk_sender: mpsc::Sender<Chunk>,
     next_serial: u64,
+    tell: Tell,
 }
 
 #[derive(Debug)]
@@ -86,9 +131,11 @@ struct Document {
 /// What a document was asked to be: the brief it was first written from, and the changes asked
 /// for since.
 ///
-/// A document is written from this again only when it is amended while it is not whole on
-/// screen. So once the changes outgrow [`MAX_KEPT_CHANGE_CHARS`] the oldest are forgotten,
-/// rather than the amendment that brought them there refused.
+/// A document is written from this again only while nothing written from its brief has been
+/// whole: the first writing failed, or is still under way when a change is asked for. Every
+/// change counts then, so one that would take them past [`MAX_KEPT_CHANGE_CHARS`] is refused
+/// before it gets here. Once a document has been whole, a change is made to that document,
+/// which shows every change before it, and the oldest are forgotten here to make room.
 #[derive(Debug, Clone)]
 struct Asked {
     brief: String,
@@ -105,15 +152,14 @@ impl Asked {
 
     fn amend(&mut self, change: String) {
         self.changes.push_back(change);
-        while self
-            .changes
-            .iter()
-            .map(|change| change.chars().count())
-            .sum::<usize>()
-            > MAX_KEPT_CHANGE_CHARS
-        {
+        while self.chars_of_changes() > MAX_KEPT_CHANGE_CHARS {
             self.changes.pop_front();
         }
+    }
+
+    /// How long the changes are together, in characters.
+    fn chars_of_changes(&self) -> usize {
+        chars_of(&self.changes)
     }
 
     /// The brief to write the document from when there is none to start from.
@@ -141,10 +187,21 @@ struct Job {
     /// Whether the scene holds this job's document. Until its first piece arrives, a job that
     /// replaces a complete document leaves that document on screen.
     begun: bool,
-    /// The change this job makes to the complete document that was on screen when it started.
-    /// `None` when it writes its document from a brief alone.
-    change: Option<String>,
+    /// The changes this job makes to the complete document that was on screen when it
+    /// started, oldest first. `None` when it writes its document from a brief alone.
+    changes: Option<Vec<String>>,
     fallback: Fallback,
+}
+
+/// A revision that changes a surface's complete document and keeps the rest of it.
+struct Amendment {
+    whole: String,
+    /// What to change, oldest first: what a job that is called off was still to change, and
+    /// then what is asked for now.
+    changes: Vec<String>,
+    /// Whether that job had taken the complete document off the screen, where it goes back
+    /// until the new one starts to arrive.
+    put_back: bool,
 }
 
 /// What a surface goes back to when the writing of its new document fails.
@@ -183,13 +240,25 @@ impl Runtime {
             chunks,
             chunk_sender,
             next_serial: 0,
+            tell: Tell(Box::new(|_| {})),
         }
     }
 
+    /// Has `tell` called with every [`Trouble`] as it happens. It is called on the task that
+    /// runs the runtime, so it should return soon.
+    pub fn on_trouble(mut self, tell: impl Fn(Trouble) + Send + Sync + 'static) -> Self {
+        self.tell = Tell(Box::new(tell));
+        self
+    }
+
     /// Runs until the shell stops sending lines or the session ends. A session that failed is
-    /// an error, and the person is told with a caption before this returns. However it ends,
+    /// an error. Before this returns, the person is told in a message that stands on every
+    /// page until the shell stops, and that a page opened later is shown too. However it ends,
     /// no document is left open: a surface whose document was still being written goes back
     /// to the document it had, or shows the note that it could not be written.
+    ///
+    /// The runtime takes the typed lines with it when it ends, which makes the shell take the
+    /// input off every page: a line typed after that would reach no one.
     ///
     /// Dropping the future stops the runtime where it stands, and every document that is
     /// being written with it, so those stay open on screen. To stop it and leave the screen
@@ -232,12 +301,12 @@ impl Runtime {
         };
         self.abandon_writing();
         ended.map_err(|error| {
-            self.shell.caption(Caption {
-                speaker: Speaker::Model,
-                text: SESSION_LOST.to_owned(),
-                is_final: true,
+            let error = RuntimeError::Session(error);
+            self.shell.standing(Some(SESSION_LOST.to_owned()));
+            (self.tell.0)(Trouble::SessionFailed {
+                detail: with_causes(&error),
             });
-            RuntimeError::Session(error)
+            error
         })
     }
 
@@ -300,6 +369,7 @@ impl Runtime {
                 let commission = Commission {
                     title: title.clone(),
                     placement,
+                    stage: self.shell.stage_size(),
                     brief: brief.clone(),
                     current: None,
                 };
@@ -314,7 +384,7 @@ impl Runtime {
                 .map_err(|error| error.to_string())?;
                 let job = Job {
                     begun: true,
-                    change: None,
+                    changes: None,
                     fallback: Fallback::default(),
                     ..self.start_writing(&id, commission)
                 };
@@ -383,34 +453,93 @@ impl Runtime {
         let title = surface.title.clone();
         let placement = surface.placement;
 
-        let state = self.documents.get(id).map(|document| &document.state);
-        // A revision that has not put anything on screen yet.
-        let waiting = match state {
-            Some(State::Writing(job)) if !job.begun => Some(job),
-            _ => None,
+        let document = self.documents.get(id);
+        let state = document.map(|document| &document.state);
+        // An amendment is made to the surface's complete document, along with the changes that
+        // a job called off now was still to make to it. That document is on screen, or an
+        // amendment that had begun to arrive took it off, and then it goes back there.
+        let whole = match (mode, state) {
+            (Mode::Replace, _) | (Mode::Amend, Some(State::Failed)) => None,
+            (Mode::Amend, Some(State::Complete) | None) => Some((html, &[][..], false)),
+            (Mode::Amend, Some(State::Writing(job))) => match job {
+                Job {
+                    begun: false,
+                    changes: Some(waiting),
+                    ..
+                } => Some((html, &waiting[..], false)),
+                Job {
+                    begun: true,
+                    changes: Some(begun),
+                    fallback:
+                        Fallback {
+                            html: Some(put_aside),
+                            ..
+                        },
+                    ..
+                } => Some((put_aside.as_str(), &begun[..], true)),
+                // It writes from a brief alone, so there is nothing whole that it changes.
+                _ => None,
+            },
         };
+        let amendment = match whole {
+            Some((whole, earlier, put_back)) => {
+                let mut changes = earlier.to_vec();
+                changes.push(brief.clone());
+                let length = chars_of(&changes);
+                if length > MAX_KEPT_CHANGE_CHARS {
+                    return Err(format!(
+                        "brief: with this one, the changes waiting to be made to surface `{id}` \
+                         come to {length} characters, and the most is {MAX_KEPT_CHANGE_CHARS}. \
+                         Nothing was changed. Wait for the notice that its document is \
+                         finished and ask for this change then, or use mode \"replace\" with a \
+                         brief that says everything the document should show."
+                    ));
+                }
+                Some(Amendment {
+                    whole: whole.to_owned(),
+                    changes,
+                    put_back,
+                })
+            }
+            None => None,
+        };
+        // Without a complete document, an amendment is written from everything that was asked
+        // for so far, and none of that may go missing.
+        if let (Mode::Amend, None, Some(document)) = (mode, &amendment, document) {
+            let length = document.asked.chars_of_changes() + brief.chars().count();
+            if length > MAX_KEPT_CHANGE_CHARS {
+                return Err(format!(
+                    "brief: surface `{id}` has no finished document to make a change to, so it \
+                     would be written again from its brief and every change asked for since. \
+                     With this one those changes come to {length} characters, and the most is \
+                     {MAX_KEPT_CHANGE_CHARS}. Nothing was changed. Use mode \"replace\" with a \
+                     brief that says everything the document should show."
+                ));
+            }
+        }
+
         // A complete document stays on screen until the new one starts to arrive. A failure
         // note or a half-written document is cleared now, for the new one to fill.
-        let stays_on_screen = waiting.is_some() || matches!(state, Some(State::Complete) | None);
-        // An amendment is made to the document on screen when that is whole, along with any
-        // change that was still waiting to be made to it. Otherwise it is written from
-        // everything that was asked for so far.
-        let change = match (mode, waiting) {
-            (Mode::Amend, None) if stays_on_screen => Some(brief.clone()),
-            (
-                Mode::Amend,
-                Some(Job {
-                    change: Some(waiting),
-                    ..
-                }),
-            ) => Some(format!("{waiting}{AFTERWARDS}{brief}")),
-            (Mode::Amend | Mode::Replace, _) => None,
+        let stays = match state {
+            Some(State::Complete) | None => true,
+            Some(State::Writing(job)) => !job.begun,
+            Some(State::Failed) => false,
         };
-        let current = change.is_some().then(|| html.to_owned());
-        if !stays_on_screen {
+        let put_back = amendment
+            .as_ref()
+            .is_some_and(|amendment| amendment.put_back);
+        let shown = match &amendment {
+            Some(amendment) if put_back => Some(Content::Web {
+                html: amendment.whole.clone(),
+                streaming: false,
+            }),
+            _ if stays => None,
+            _ => Some(unfinished("")),
+        };
+        if let Some(content) = shown {
             self.apply(vec![Op::SetContent {
                 id: id.clone(),
-                content: unfinished(""),
+                content,
             }])
             .map_err(|error| error.to_string())?;
         }
@@ -427,7 +556,11 @@ impl Runtime {
             State::Failed => Fallback::default(),
             State::Writing(job) => {
                 job.task.abort();
-                job.fallback
+                Fallback {
+                    // Put back, the document is on screen and no longer held here.
+                    html: job.fallback.html.filter(|_| !put_back),
+                    asked: job.fallback.asked,
+                }
             }
         };
         let asked = match (mode, earlier) {
@@ -438,16 +571,25 @@ impl Runtime {
             (Mode::Amend, None) | (Mode::Replace, _) => Asked::new(brief),
         };
 
+        let (current, changes) = match amendment {
+            Some(amendment) => (Some(amendment.whole), Some(amendment.changes)),
+            None => (None, None),
+        };
         let commission = Commission {
             title,
             placement,
-            // The writer of an amendment is given the document, so the change is all it needs.
-            brief: change.clone().unwrap_or_else(|| asked.brief()),
+            stage: self.shell.stage_size(),
+            // The writer of an amendment is given the document, so the changes are all it
+            // needs.
+            brief: match &changes {
+                Some(changes) => changes.join(AFTERWARDS),
+                None => asked.brief(),
+            },
             current,
         };
         let job = Job {
-            begun: !stays_on_screen,
-            change,
+            begun: !(stays || put_back),
+            changes,
             fallback,
             ..self.start_writing(id, commission)
         };
@@ -476,7 +618,7 @@ impl Runtime {
             serial,
             task,
             begun: false,
-            change: None,
+            changes: None,
             fallback: Fallback::default(),
         }
     }
@@ -583,8 +725,11 @@ impl Runtime {
             None => format!("The document for surface `{surface}` is finished and on screen."),
             Some((failure, raw)) => {
                 // The front model is told the kind of failure in a fixed phrase, which it may
-                // say aloud. What the provider said goes here, for whoever runs the system.
-                eprintln!("tabula: writing the document of surface `{surface}` failed: {raw}");
+                // say aloud. What the provider said is for whoever runs the system.
+                (self.tell.0)(Trouble::WritingFailed {
+                    surface: surface.clone(),
+                    detail: raw,
+                });
                 let reason = failure.phrase();
                 if self.settle_failed(surface, job) {
                     format!(
@@ -729,6 +874,14 @@ impl Runtime {
             )
         }
     }
+}
+
+/// How long changes are together, in characters.
+fn chars_of<'a>(changes: impl IntoIterator<Item = &'a String>) -> usize {
+    changes
+        .into_iter()
+        .map(|change| change.chars().count())
+        .sum()
 }
 
 /// A document that is still being written, as far as it has come.
