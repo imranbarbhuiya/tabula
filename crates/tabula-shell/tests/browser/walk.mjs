@@ -338,15 +338,15 @@ export async function walk({ context, report, binary, shot }) {
     {
       const state = await snapshot(page);
       const [guideBox, timerBox] = state.surfaces;
-      const wanted = placed(TIMER_FIRST, state.viewport);
+      const wanted = placed(TIMER_FIRST, state.stage);
       report.check("at 1280x720 the frames sit where their placements say", {
         ok:
           guideBox.id === "guide" &&
           timerBox.id === "timer" &&
-          sameRect(guideBox.rect, placed(FULL, state.viewport)) &&
+          sameRect(guideBox.rect, placed(FULL, state.stage)) &&
           sameRect(timerBox.rect, wanted) &&
           sameRect(timerBox.frameRect, wanted),
-        expected: `guide ${rounded(placed(FULL, state.viewport))}, timer box and frame ${rounded(wanted)}`,
+        expected: `guide ${rounded(placed(FULL, state.stage))}, timer box and frame ${rounded(wanted)}`,
         seen: `guide ${rounded(guideBox.rect)}, timer box ${rounded(timerBox.rect)}, frame ${rounded(timerBox.frameRect)}`,
       });
     }
@@ -410,7 +410,7 @@ export async function walk({ context, report, binary, shot }) {
     {
       const state = await snapshot(page);
       const timerBox = state.surfaces.find((surface) => surface.id === "timer");
-      const wanted = placed(TIMER_FINAL, state.viewport);
+      const wanted = placed(TIMER_FINAL, state.stage);
       report.check("place moves the frame without recreating it", {
         ok: sameRect(timerBox.rect, wanted) && timerBox.serial === timer.serial,
         expected: `timer at ${rounded(wanted)}, in the element it was opened in`,
@@ -673,26 +673,26 @@ export async function walk({ context, report, binary, shot }) {
     const atRest = await snapshot(page);
     {
       await page.setViewportSize({ width: 1000, height: 800 });
-      const wanted = placed(TIMER_FINAL, [1000, 800]);
       await page
         .waitForFunction(
           (width) => Math.abs(document.querySelector('[data-surface="timer"]').getBoundingClientRect().width - width) <= 1,
-          wanted[2],
+          TIMER_FINAL[2] * 1000,
         )
         .catch(() => {});
       const state = await snapshot(page);
+      const wanted = placed(TIMER_FINAL, state.stage);
       const guideBox = state.surfaces.find((surface) => surface.id === "guide");
       const timerBox = state.surfaces.find((surface) => surface.id === "timer");
       const inner = await timer.frame.evaluate(() => [innerWidth, innerHeight]);
       report.check("after resizing to 1000x800 the frames follow their placements", {
         ok:
           state.viewport.join("x") === "1000x800" &&
-          sameRect(guideBox.rect, [0, 0, 1000, 800]) &&
+          sameRect(guideBox.rect, placed(FULL, state.stage)) &&
           sameRect(timerBox.rect, wanted) &&
           near(inner[0], wanted[2]) &&
           near(inner[1], wanted[3]) &&
           timerBox.serial === timer.serial,
-        expected: `guide [0, 0, 1000, 800], timer ${rounded(wanted)} with a document viewport of the same size, in the same element`,
+        expected: `guide ${rounded(placed(FULL, state.stage))}, timer ${rounded(wanted)} with a document viewport of the same size, in the same element`,
         seen: `guide ${rounded(guideBox.rect)}, timer ${rounded(timerBox.rect)}, timer document viewport ${inner.join("x")}, same element: ${timerBox.serial === timer.serial}`,
       });
       await shot(page, "15-resized-1000x800");

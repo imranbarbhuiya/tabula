@@ -150,6 +150,7 @@ export function animationFrames(target, count = 3) {
 export function snapshot(page) {
   return page.evaluate(() => ({
     viewport: [innerWidth, innerHeight],
+    stage: (({ width, height }) => [width, height])(document.querySelector("#stage").getBoundingClientRect()),
     revision: Number(document.documentElement.dataset.revision),
     connected: document.documentElement.dataset.connected,
     surfaces: [...document.querySelectorAll("#stage > .surface")]
@@ -271,7 +272,7 @@ export function near(a, b, tolerance = 1) {
   return Math.abs(a - b) <= tolerance;
 }
 
-/** The pixels a placement in screen fractions comes to in a viewport. */
+/** The pixels a placement in fractions comes to on a stage of the given size. */
 export function placed([x, y, w, h], [width, height]) {
   return [x * width, y * height, w * width, h * height];
 }

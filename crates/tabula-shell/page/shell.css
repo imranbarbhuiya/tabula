@@ -2,6 +2,9 @@
   color-scheme: dark;
   --stage: #08090b;
   --ink: #f4f5f7;
+  --text-line-size: clamp(1rem, 1.4vw, 1.75rem);
+  --text-line-height: calc(var(--text-line-size) * 2.2);
+  --overlay-gap: 2.4vh;
 }
 
 html,
@@ -18,6 +21,11 @@ body {
   position: fixed;
   inset: 0;
   z-index: 0;
+}
+
+/* The text line stays on screen, so it gets a band of its own below the surfaces. */
+:root:has(#text-line) #stage {
+  bottom: calc(var(--text-line-height) + 2 * var(--overlay-gap));
 }
 
 .surface {
@@ -52,7 +60,7 @@ body {
   flex-direction: column;
   align-items: center;
   gap: 1.2vh;
-  padding: 0 6vw 2.4vh;
+  padding: 0 6vw var(--overlay-gap);
   pointer-events: none;
 }
 
@@ -87,8 +95,10 @@ body {
 }
 
 #text-line {
+  box-sizing: border-box;
   width: min(64vw, 56rem);
-  padding: 0.5em 0.9em;
+  height: var(--text-line-height);
+  padding: 0 0.9em;
   border: 0;
   border-radius: 0.5em;
   outline: none;
@@ -96,7 +106,7 @@ body {
   backdrop-filter: blur(12px);
   color: var(--ink);
   font: inherit;
-  font-size: clamp(1rem, 1.4vw, 1.75rem);
+  font-size: var(--text-line-size);
   pointer-events: auto;
 }
 

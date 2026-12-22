@@ -192,7 +192,7 @@ async function check(context, report, url, shot) {
 
   await report.attempt(
     "the finished guide fills the screen, complete and without the code fence it was sent in",
-    "five steps, the load events run, no backticks, the surface at [0, 0, 1280, 720]",
+    "five steps, the load events run, no backticks, the surface filling the stage",
     async () => {
       const frame = await finishedFrame(page, "guide", FINISHED);
       const document = await frame.evaluate(() => ({
@@ -210,7 +210,7 @@ async function check(context, report, url, shot) {
           !document.text.includes("`") &&
           document.text.startsWith("A pot of tea") &&
           document.background === "rgb(13, 16, 20)" &&
-          sameRect(guide.rect, placed([0, 0, 1, 1], state.viewport)),
+          sameRect(guide.rect, placed([0, 0, 1, 1], state.stage)),
         seen: `${document.state}, ${document.steps} steps, text starting ${JSON.stringify(document.text.slice(0, 24))}, background ${document.background}, surface at ${rounded(guide.rect)}`,
       };
     },
@@ -253,8 +253,8 @@ async function check(context, report, url, shot) {
       return {
         ok:
           state.surfaces.length === 2 &&
-          sameRect(rect("guide"), placed([0, 0, 0.6, 1], state.viewport)) &&
-          sameRect(rect("timer"), placed([0.6, 0, 0.4, 1], state.viewport)) &&
+          sameRect(rect("guide"), placed([0, 0, 0.6, 1], state.stage)) &&
+          sameRect(rect("timer"), placed([0.6, 0, 0.4, 1], state.stage)) &&
           ticks >= 2 &&
           clock === reading,
         seen: `guide at ${rounded(rect("guide"))}, timer at ${rounded(rect("timer"))}, clock reading ${clock} after ${ticks} ticks`,
