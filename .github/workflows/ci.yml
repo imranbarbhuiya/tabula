@@ -51,3 +51,30 @@ jobs:
           name: compositor-headless
           path: headless-artifacts
           if-no-files-found: ignore
+
+  shell-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TABULA_BROWSER_ARTIFACTS: ${{ github.workspace }}/browser-artifacts
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build -p tabula-shell --example demo --locked
+      - name: Install Playwright and Chromium for this job
+        working-directory: crates/tabula-shell/tests/browser
+        run: |
+          npm install --prefix . --no-save --no-package-lock playwright@1.64.1
+          npx playwright install --with-deps chromium
+      - name: Let Chromium's sandbox create user namespaces where the runner restricts them
+        run: |
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" = "1" ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - run: node crates/tabula-shell/tests/browser/check.mjs
+      - name: Keep the screenshots of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: shell-browser
+          path: browser-artifacts
+          if-no-files-found: ignore

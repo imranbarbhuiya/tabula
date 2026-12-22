@@ -8,6 +8,7 @@ use std::error::Error;
 use std::io::{Write, stdout};
 use std::process::ExitCode;
 
+use tabula_model::claude::PromptCache;
 use tabula_model::{ClaudeModel, Message, Model, Request, StreamItem};
 
 #[tokio::main(flavor = "current_thread")]
@@ -33,7 +34,7 @@ async fn chat() -> Result<ExitCode, Box<dyn Error>> {
         return Ok(ExitCode::from(2));
     }
 
-    let model = ClaudeModel::from_env()?;
+    let model = ClaudeModel::from_env()?.with_prompt_cache(PromptCache::Prefix);
     let request = Request {
         system: String::new(),
         messages: vec![Message::user(prompt)],
@@ -51,8 +52,8 @@ async fn chat() -> Result<ExitCode, Box<dyn Error>> {
             StreamItem::Finish { stop_reason, usage } => {
                 println!();
                 eprintln!(
-                    "{stop_reason:?}: {} tokens in, {} tokens out",
-                    usage.input_tokens, usage.output_tokens
+                    "{stop_reason:?}: {} tokens in ({} read from cache), {} tokens out",
+                    usage.input_tokens, usage.cache_read_tokens, usage.output_tokens
                 );
             }
             StreamItem::ToolCall(_) | StreamItem::Opaque(_) => {}

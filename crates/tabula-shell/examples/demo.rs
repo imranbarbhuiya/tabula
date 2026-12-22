@@ -3,10 +3,16 @@
 //! ```sh
 //! cargo run -p tabula-shell --example demo
 //! cargo run -p tabula-shell --example demo -- 127.0.0.1:4010
+//! cargo run -p tabula-shell --example demo -- --step
 //! ```
 //!
 //! Open the printed URL in a browser. The address defaults to a free port on the loopback
 //! interface. Lines typed into the page are printed here and echoed back as a caption.
+//!
+//! With `--step` the demo names each step before taking it, as `next: <step> at revision <n>`,
+//! and takes it once a line arrives on standard input. A script that checks the page holds the
+//! scene still that way for as long as it needs to look, and knows which revision the page
+//! must have reached. The demo ends when its input does.
 
 use std::error::Error;
 use std::net::SocketAddr;
@@ -16,6 +22,7 @@ use tabula_scene::{
     AppId, Content, Op, Patch, PatchError, Placement, Region, Scene, Surface, SurfaceId,
 };
 use tabula_shell::{Caption, Shell, ShellConfig, ShellHandle, Speaker};
+use tokio::sync::mpsc;
 use tokio::time::sleep;
 
 /// The guide as far as it is written before the writer stops to think.
@@ -152,9 +159,27 @@ const STREAM_INTERVAL: Duration = Duration::from_millis(35);
 struct Runtime {
     scene: Scene,
     shell: ShellHandle,
+    cycle: u32,
+    /// With `--step`, yields once for every line on standard input.
+    go: Option<mpsc::UnboundedReceiver<()>>,
 }
 
 impl Runtime {
+    /// Says which step of the scene is played next, and with `--step` first waits to be told
+    /// to play it.
+    async fn step(&mut self, name: &str) -> Result<(), Box<dyn Error>> {
+        if let Some(go) = &mut self.go {
+            println!("next: {name} at revision {}", self.scene.revision());
+            go.recv().await.ok_or("standard input ended")?;
+        }
+        self.note(name);
+        Ok(())
+    }
+
+    fn note(&self, what: &str) {
+        println!("cycle {}: {what}", self.cycle);
+    }
+
     fn apply(&mut self, ops: Vec<Op>) -> Result<(), PatchError> {
         let patch = Patch {
             base: self.scene.revision(),
@@ -192,6 +217,18 @@ impl Runtime {
     }
 }
 
+fn lines_of_standard_input() -> mpsc::UnboundedReceiver<()> {
+    let (arrived, lines) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            if line.is_err() || arrived.send(()).is_err() {
+                break;
+            }
+        }
+    });
+    lines
+}
+
 /// A document given whole.
 fn web(html: &str) -> Content {
     Content::Web {
@@ -216,13 +253,12 @@ async fn pause(millis: u64) {
     sleep(Duration::from_millis(millis)).await;
 }
 
-async fn play(runtime: &mut Runtime, cycle: u32) -> Result<(), Box<dyn Error>> {
-    let step = |name: &str| println!("cycle {cycle}: {name}");
+async fn play(runtime: &mut Runtime) -> Result<(), Box<dyn Error>> {
     let guide = SurfaceId::new("guide")?;
     let timer = SurfaceId::new("timer")?;
     let terminal = SurfaceId::new("terminal")?;
 
-    step("clearing");
+    runtime.step("clearing").await?;
     let leftovers: Vec<Op> = runtime
         .scene
         .surfaces()
@@ -246,7 +282,7 @@ async fn play(runtime: &mut Runtime, cycle: u32) -> Result<(), Box<dyn Error>> {
         )
         .await;
 
-    step("streaming the guide");
+    runtime.step("streaming the guide").await?;
     runtime.apply(vec![Op::Open {
         surface: Surface {
             id: guide.clone(),
@@ -256,20 +292,20 @@ async fn play(runtime: &mut Runtime, cycle: u32) -> Result<(), Box<dyn Error>> {
         },
     }])?;
     runtime.stream(&guide, GUIDE_OPENING).await?;
-    step("pausing mid-document");
+    runtime.step("pausing mid-document").await?;
     pause(3000).await;
-    step("continuing the guide");
+    runtime.step("continuing the guide").await?;
     runtime.stream(&guide, GUIDE_REST).await?;
-    step("guide streamed");
+    runtime.step("guide streamed").await?;
     pause(2500).await;
-    step("finishing the guide");
+    runtime.step("finishing the guide").await?;
     runtime.apply(vec![Op::FinishHtml { id: guide.clone() }])?;
     pause(2500).await;
 
     runtime
         .say(Speaker::Model, "And a timer for the steeping.")
         .await;
-    step("opening the timer");
+    runtime.step("opening the timer").await?;
     runtime.apply(vec![Op::Open {
         surface: Surface {
             id: timer.clone(),
@@ -280,7 +316,7 @@ async fn play(runtime: &mut Runtime, cycle: u32) -> Result<(), Box<dyn Error>> {
     }])?;
     pause(6000).await;
 
-    step("moving the timer");
+    runtime.step("moving the timer").await?;
     for (x, y, w, h) in [
         (0.64, 0.2, 0.32, 0.4),
         (0.66, 0.32, 0.3, 0.39),
@@ -293,17 +329,17 @@ async fn play(runtime: &mut Runtime, cycle: u32) -> Result<(), Box<dyn Error>> {
         }])?;
         pause(350).await;
     }
-    step("timer moved");
+    runtime.step("timer moved").await?;
     pause(2500).await;
 
-    step("raising the guide");
+    runtime.step("raising the guide").await?;
     runtime.apply(vec![Op::Raise { id: guide.clone() }])?;
     pause(2500).await;
-    step("raising the timer");
+    runtime.step("raising the timer").await?;
     runtime.apply(vec![Op::Raise { id: timer.clone() }])?;
     pause(2000).await;
 
-    step("retitling and focusing the timer");
+    runtime.step("retitling and focusing the timer").await?;
     runtime.apply(vec![
         Op::SetTitle {
             id: timer.clone(),
@@ -315,7 +351,7 @@ async fn play(runtime: &mut Runtime, cycle: u32) -> Result<(), Box<dyn Error>> {
     ])?;
     pause(2000).await;
 
-    step("opening a client surface");
+    runtime.step("opening a client surface").await?;
     runtime.apply(vec![
         Op::Focus { id: None },
         Op::Open {
@@ -334,52 +370,57 @@ async fn play(runtime: &mut Runtime, cycle: u32) -> Result<(), Box<dyn Error>> {
     runtime
         .say(Speaker::Model, "Let me shorten that guide.")
         .await;
-    step("replacing the guide");
+    runtime.step("replacing the guide").await?;
     runtime.apply(vec![Op::SetContent {
         id: guide.clone(),
         content: web(SUMMARY),
     }])?;
     pause(3000).await;
 
-    step("appending to the finished guide");
+    runtime.step("appending to the finished guide").await?;
     let afterthought = Op::AppendHtml {
         id: guide.clone(),
         chunk: AFTERTHOUGHT.to_owned(),
     };
     match runtime.apply(vec![afterthought.clone()]) {
-        Err(refusal) => step(&format!("refused: {refusal}")),
+        Err(refusal) => runtime.note(&format!("refused: {refusal}")),
         Ok(()) => return Err("a complete document took more html".into()),
     }
     pause(2500).await;
 
     runtime.say(Speaker::Model, "One more thing.").await;
-    step("writing the guide again as a stream");
+    runtime.step("writing the guide again as a stream").await?;
     runtime.apply(vec![Op::SetContent {
         id: guide.clone(),
         content: streaming(SUMMARY),
     }])?;
     pause(3000).await;
-    step("adding the afterthought");
+    runtime.step("adding the afterthought").await?;
     runtime.apply(vec![afterthought])?;
     pause(2500).await;
-    step("finishing the guide again");
+    runtime.step("finishing the guide again").await?;
     runtime.apply(vec![Op::FinishHtml { id: guide.clone() }])?;
     pause(2500).await;
 
-    step("closing the client surface");
+    runtime.step("closing the client surface").await?;
     runtime.apply(vec![Op::Close { id: terminal }])?;
     runtime.say(Speaker::Model, "Enjoy your tea.").await;
-    step("holding");
+    runtime.step("holding").await?;
     pause(15_000).await;
     Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let addr: SocketAddr = match std::env::args().nth(1) {
-        Some(addr) => addr.parse()?,
-        None => SocketAddr::from(([127, 0, 0, 1], 0)),
-    };
+    let mut addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    let mut go = None;
+    for argument in std::env::args().skip(1) {
+        if argument == "--step" {
+            go = Some(lines_of_standard_input());
+        } else {
+            addr = argument.parse()?;
+        }
+    }
     let mut shell = Shell::bind(addr, ShellConfig { text_mode: true }).await?;
     println!("shell: {}", shell.url());
 
@@ -399,10 +440,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut runtime = Runtime {
         scene: Scene::default(),
         shell: shell.handle.clone(),
+        cycle: 0,
+        go,
     };
-    let mut cycle = 0;
     loop {
-        cycle += 1;
-        play(&mut runtime, cycle).await?;
+        runtime.cycle += 1;
+        play(&mut runtime).await?;
     }
 }

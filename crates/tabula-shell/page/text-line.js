@@ -7,7 +7,7 @@ export class TextLine {
 
   /**
    * @param {HTMLElement} root
-   * @param {(line: string) => boolean} submit Returns whether the line was sent.
+   * @param {(line: string) => import("./connection.js").Sent} submit
    */
   constructor(root, submit) {
     this.#root = root;
@@ -34,7 +34,19 @@ export class TextLine {
     input.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" || event.isComposing) return;
       const line = input.value.trim();
-      if (line !== "" && this.#submit(line)) input.value = "";
+      if (line === "") return;
+      // A line that was not sent stays in the input, to be sent again or cut down.
+      const sent = this.#submit(line);
+      if (sent === "sent") {
+        input.value = "";
+      } else if (sent === "too_large") {
+        input.setAttribute("aria-invalid", "true");
+        input.title = "This line is too long to send.";
+      }
+    });
+    input.addEventListener("input", () => {
+      input.removeAttribute("aria-invalid");
+      input.removeAttribute("title");
     });
     this.#input = input;
     this.#root.append(input);

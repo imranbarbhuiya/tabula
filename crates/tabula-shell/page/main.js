@@ -32,14 +32,14 @@ const connection = new Connection(
         textLine.toggle(message.text_mode);
         break;
       case "scene":
-        stage.reset(message.scene);
+        stage.reset(message.epoch, message.scene);
         connection.settled();
         break;
       case "ops":
         try {
           stage.apply(message.revision, message.ops);
         } catch (error) {
-          console.warn("Lost track of the scene, asking for it again.", error);
+          console.warn("Lost track of the scene, connecting again to catch up.", error);
           connection.resync();
         }
         break;

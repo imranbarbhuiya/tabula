@@ -86,15 +86,15 @@ impl TokenCounts {
         self.output_tokens = newer.output_tokens.or(self.output_tokens);
     }
 
+    /// The API counts the cached parts of a prompt apart from the rest.
     fn usage(&self) -> Usage {
-        let input = [
-            self.input_tokens,
-            self.cache_creation_input_tokens,
-            self.cache_read_input_tokens,
-        ];
+        let cache_read_tokens = self.cache_read_input_tokens.unwrap_or(0);
+        let cache_write_tokens = self.cache_creation_input_tokens.unwrap_or(0);
         Usage {
-            input_tokens: input.into_iter().flatten().sum(),
+            input_tokens: self.input_tokens.unwrap_or(0) + cache_read_tokens + cache_write_tokens,
             output_tokens: self.output_tokens.unwrap_or(0),
+            cache_read_tokens,
+            cache_write_tokens,
         }
     }
 }

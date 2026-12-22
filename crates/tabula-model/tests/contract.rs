@@ -91,6 +91,7 @@ fn response() -> Vec<StreamItem> {
             usage: Usage {
                 input_tokens: 12,
                 output_tokens: 34,
+                ..Usage::default()
             },
         },
     ]
@@ -149,11 +150,27 @@ fn unknown_fields_are_rejected() {
 }
 
 #[test]
-fn absorbing_a_response_rebuilds_the_turn_in_order() {
-    let mut turn = Message {
-        role: Role::Assistant,
-        content: Vec::new(),
+fn cached_token_counts_are_written_only_when_there_are_any() {
+    let usage = Usage {
+        input_tokens: 4312,
+        output_tokens: 7,
+        cache_read_tokens: 4000,
+        cache_write_tokens: 300,
     };
+    let shape = json!({
+        "input_tokens": 4312,
+        "output_tokens": 7,
+        "cache_read_tokens": 4000,
+        "cache_write_tokens": 300
+    });
+
+    assert_eq!(serde_json::to_value(usage).unwrap(), shape);
+    assert_eq!(serde_json::from_value::<Usage>(shape).unwrap(), usage);
+}
+
+#[test]
+fn absorbing_a_response_rebuilds_the_turn_in_order() {
+    let mut turn = Message::assistant();
 
     for item in response() {
         turn.absorb(&item);
@@ -185,4 +202,39 @@ fn text_on_either_side_of_another_block_stays_separate() {
             Block::Text("Two".to_owned()),
         ]
     );
+}
+
+#[test]
+fn a_turn_keeps_its_calls_whatever_the_stop_reason() {
+    for stop_reason in [StopReason::MaxTokens, StopReason::Refusal] {
+        let mut turn = Message::assistant();
+        let mut items = response();
+        items.pop();
+        items.push(StreamItem::Finish {
+            stop_reason,
+            usage: Usage::default(),
+        });
+
+        for item in &items {
+            turn.absorb(item);
+        }
+
+        assert_eq!(turn, assistant_turn());
+    }
+}
+
+#[test]
+fn stripping_opaque_blocks_keeps_everything_else_in_place() {
+    let mut stripped = request();
+    stripped.messages.push(Message {
+        role: Role::Assistant,
+        content: vec![Block::Opaque(reasoning())],
+    });
+
+    stripped.strip_opaque();
+
+    let mut expected = request();
+    expected.messages[1].content.remove(0);
+    expected.messages.push(Message::assistant());
+    assert_eq!(stripped, expected);
 }

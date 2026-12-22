@@ -9,7 +9,4 @@ pub enum ShellError {
         #[source]
         source: io::Error,
     },
-
-    #[error("the shell server failed")]
-    Serve(#[source] io::Error),
 }

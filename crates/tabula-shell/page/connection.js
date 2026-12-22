@@ -2,11 +2,12 @@
  * @typedef {import("./stage.js").Scene} Scene
  * @typedef {import("./stage.js").Op} Op
  * @typedef {import("./captions.js").Caption} Caption
- * @typedef {{type: "hello", text_mode: boolean}
- *   | {type: "scene", scene: Scene}
+ * @typedef {{type: "hello", text_mode: boolean, max_message_bytes: number}
+ *   | {type: "scene", epoch: string, scene: Scene}
  *   | {type: "ops", revision: number, ops: Op[]}
  *   | ({type: "caption"} & Caption)} ServerMessage
  * @typedef {{type: "text", line: string}} ClientMessage
+ * @typedef {"sent" | "offline" | "too_large"} Sent
  */
 
 const FIRST_RETRY_MS = 250;
@@ -17,6 +18,8 @@ export class Connection {
   /** @type {WebSocket | null} */
   #socket = null;
   #failures = 0;
+  /** The largest message, in bytes, the server reads. It says so when it greets the page. */
+  #limit = Infinity;
   #url;
   #receive;
   #report;
@@ -34,16 +37,21 @@ export class Connection {
   }
 
   /**
+   * Sends a message, unless there is no connection or the message is larger than the server
+   * reads, which would cost the connection.
+   *
    * @param {ClientMessage} message
-   * @returns {boolean} Whether there was a connection to send it on.
+   * @returns {Sent}
    */
   send(message) {
-    if (this.#socket?.readyState !== WebSocket.OPEN) return false;
-    this.#socket.send(JSON.stringify(message));
-    return true;
+    if (this.#socket?.readyState !== WebSocket.OPEN) return "offline";
+    const text = JSON.stringify(message);
+    if (new TextEncoder().encode(text).length > this.#limit) return "too_large";
+    this.#socket.send(text);
+    return "sent";
   }
 
-  /** Gives up on the current connection and opens another, which begins with a full scene. */
+  /** Gives up on the current connection and opens another, which begins with a scene. */
   resync() {
     const socket = this.#socket;
     if (!socket) return;
@@ -63,7 +71,11 @@ export class Connection {
       if (socket === this.#socket) this.#report(true);
     });
     socket.addEventListener("message", (event) => {
-      if (socket === this.#socket) this.#receive(JSON.parse(event.data));
+      if (socket !== this.#socket) return;
+      /** @type {ServerMessage} */
+      const message = JSON.parse(event.data);
+      if (message.type === "hello") this.#limit = message.max_message_bytes;
+      this.#receive(message);
     });
     socket.addEventListener("close", () => {
       if (socket === this.#socket) this.#lose();

@@ -25,12 +25,22 @@ pub enum ServerMessage<'a> {
     Hello {
         /// Whether the page should offer the single-line input.
         text_mode: bool,
+        /// The largest message, in bytes of UTF-8, that the server reads from a page. A page
+        /// that sends a larger one is disconnected, so it must refuse to send it.
+        max_message_bytes: usize,
     },
-    /// The whole scene. The page drops what it holds and renders this.
+    /// The whole scene.
+    ///
+    /// Revisions count up within an epoch and say nothing across epochs. A page that already
+    /// shows a scene of this epoch at this revision or a later one has everything in it and
+    /// keeps what it shows. Any other page drops what it holds and renders this.
     Scene {
+        epoch: Cow<'a, str>,
         scene: Cow<'a, Scene>,
     },
-    /// The ops of one applied patch. `revision` is the scene's revision after them.
+    /// The ops of one applied patch, in the epoch of the last `scene` on the connection.
+    /// `revision` is the scene's revision after them. A page already at that revision or past
+    /// it has applied them and skips them.
     Ops {
         revision: Revision,
         ops: Cow<'a, [Op]>,

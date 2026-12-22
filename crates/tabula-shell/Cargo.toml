@@ -11,6 +11,8 @@ workspace = true
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
 serde.workspace = true
 serde_json.workspace = true
 tabula-live = { path = "../tabula-live" }

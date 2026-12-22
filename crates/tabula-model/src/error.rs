@@ -23,8 +23,31 @@ pub enum ModelError {
         retry_after: Option<Duration>,
     },
 
+    /// The account has used up what it may spend. Requests keep failing
+    /// until the limit is raised or its period ends, so waiting a moment
+    /// does not help.
+    #[error("the spend limit at the model provider is reached: {message}")]
+    SpendLimit { message: String },
+
     #[error("the model provider is overloaded: {message}")]
-    Overloaded { message: String },
+    Overloaded {
+        message: String,
+        retry_after: Option<Duration>,
+    },
+
+    /// The provider refused the request because an
+    /// [`Opaque`](crate::Opaque) block in it no longer fits the
+    /// conversation: the system prompt, the tools or an earlier message
+    /// changed after the block was produced, or a block between others is
+    /// missing. [`Request`](crate::Request) lists what has to stay the same.
+    ///
+    /// The same request fails again. To recover, remove the opaque blocks
+    /// from the stored history with
+    /// [`Message::strip_opaque`](crate::Message::strip_opaque) and send the
+    /// request once more. The model then answers without that reasoning,
+    /// and the blocks it produces from here on are valid.
+    #[error("the model provider refused stale opaque blocks: {message}")]
+    StaleOpaque { message: String },
 
     /// Any other unsuccessful HTTP status. `body` is the start of the
     /// response body.
@@ -33,6 +56,7 @@ pub enum ModelError {
         status: u16,
         body: String,
         retryable: bool,
+        retry_after: Option<Duration>,
     },
 
     /// An error the provider reported after the response had started, other
@@ -68,8 +92,21 @@ impl ModelError {
             Self::Http { retryable, .. } | Self::Provider { retryable, .. } => *retryable,
             Self::Config(_)
             | Self::Authentication { .. }
+            | Self::SpendLimit { .. }
+            | Self::StaleOpaque { .. }
             | Self::MalformedStream(_)
             | Self::ScriptExhausted => false,
+        }
+    }
+
+    /// How long the provider asked the caller to wait before trying again,
+    /// when it said.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::RateLimited { retry_after, .. }
+            | Self::Overloaded { retry_after, .. }
+            | Self::Http { retry_after, .. } => *retry_after,
+            _ => None,
         }
     }
 }

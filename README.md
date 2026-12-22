@@ -41,6 +41,23 @@ System
 9. Bootable image that starts straight into the agent, tested in a VM.
 10. On-device perception and audio: presence, identity, pointing, echo cancellation.
 
+## Requirements for the embedded web engine
+
+A surface's document is written by a model and may run scripts, so the shell page shuts it in
+as far as a page can: a sandboxed frame with an origin of its own and a policy that refuses
+every load and connection it governs. Two things are out of a page's reach, and the web engine
+Tabula embeds has to provide them:
+
+- **WebRTC must be disabled.** A peer connection sends packets to whatever address it is told
+  to use as a STUN or TURN server, and no policy a page can set stops it. The page removes the
+  constructors from the realm a surface's document runs in, but a frame nested in that document
+  gets a fresh realm with them back. With WebRTC on, a surface can reach the network.
+- **Each surface frame must have a process of its own.** A document whose script never yields
+  stalls everything that shares its process: the other surfaces, and the shell page with its
+  captions and input if it shares one with them. In its own process it stalls only itself.
+
+A browser used for development meets neither, so show it only documents you trust.
+
 ## Development
 
 ```sh

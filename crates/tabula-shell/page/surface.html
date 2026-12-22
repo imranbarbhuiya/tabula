@@ -1,10 +1,21 @@
 <!doctype html>
 <meta charset="utf-8">
 <script>
+  // The surface's document runs in this realm, so what is deleted here is gone for its scripts.
+  // A frame that document nests gets a realm of its own with the constructors back, which only
+  // the engine can prevent.
+  delete window.RTCPeerConnection;
+  delete window.webkitRTCPeerConnection;
+
   // The shell hands over one port and then writes the surface's document through it: a string
   // is the next piece of html, and null, which the shell sends once the scene says the document
   // is complete, closes it. Opening the document drops this listener, so nothing but the port
-  // can write here afterwards, and the port is out of reach of the document's own scripts.
+  // can write here afterwards.
+  //
+  // The document's scripts share this realm and can get at the port, for one by replacing
+  // MessagePort.prototype.postMessage before it is next called. So the shell takes what arrives
+  // on the port as the document's own word, which decides no more than when the document is
+  // shown and whether it is loaded again.
   addEventListener("message", (event) => {
     const [port] = event.ports;
     if (event.source !== parent || !port) return;
@@ -13,14 +24,24 @@
     document.write(
       "<!doctype html><style>:where(:root){color-scheme:dark;font-family:system-ui,sans-serif}</style>",
     );
+    // A navigation that replaces the document says so here, and its completion does not. A
+    // document that opens itself again drops this listener with all the others, and changes
+    // the document's children in doing so, which is the cue to listen again.
+    const leaving = () => port.postMessage("unloading");
+    addEventListener("pagehide", leaving);
+    new MutationObserver(() => addEventListener("pagehide", leaving)).observe(document, {
+      childList: true,
+    });
 
     let reported = false;
     port.onmessage = ({ data }) => {
       if (data === null) document.close();
       else document.write(data);
-      if (!reported) {
+      // Until the body has something in it there is nothing to show in place of the document
+      // this one replaces, unless this one is complete and is simply empty.
+      if (!reported && (data === null || document.body?.firstChild)) {
         reported = true;
-        requestAnimationFrame(() => port.postMessage(null));
+        requestAnimationFrame(() => port.postMessage("painted"));
       }
     };
   });

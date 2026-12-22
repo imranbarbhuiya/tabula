@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use axum::extract::ws::Utf8Bytes;
@@ -20,11 +22,17 @@ const MIN_BACKLOG_BYTES: usize = 64 * 1024;
 /// The scene is serialised only when a snapshot is taken, never per patch, so streaming a
 /// document in small chunks costs each chunk its own size.
 pub(crate) struct Feed {
+    /// Tells this server's epochs from those of any other, such as the one it was restarted
+    /// from.
+    server: u64,
     state: Mutex<State>,
     live: broadcast::Sender<Utf8Bytes>,
 }
 
 struct State {
+    /// Counts the scenes that did not follow from the one before by the ops pages were sent.
+    /// Together with `server` it names the epoch.
+    run: u64,
     revision: Revision,
     snapshot: Utf8Bytes,
     backlog: Vec<Utf8Bytes>,
@@ -40,10 +48,15 @@ pub(crate) struct Subscription {
 impl Feed {
     pub(crate) fn new() -> Self {
         let scene = Scene::default();
+        // The standard library seeds every `RandomState` from the system's randomness, which
+        // is all an epoch needs: to differ from the last server's, not to be kept secret.
+        let server = RandomState::new().build_hasher().finish();
         Self {
+            server,
             state: Mutex::new(State {
+                run: 0,
                 revision: scene.revision(),
-                snapshot: encode_scene(&scene),
+                snapshot: encode_scene(server, 0, &scene),
                 backlog: Vec::new(),
                 backlog_bytes: 0,
             }),
@@ -67,7 +80,7 @@ impl Feed {
         state.backlog_bytes += frame.len();
         state.backlog.push(frame.clone());
         if state.backlog_bytes > state.snapshot.len().max(MIN_BACKLOG_BYTES) {
-            state.snapshot = encode_scene(scene);
+            state.snapshot = encode_scene(self.server, state.run, scene);
             state.backlog.clear();
             state.backlog_bytes = 0;
         }
@@ -95,9 +108,11 @@ impl Feed {
         }
     }
 
+    /// Starts a new epoch at `scene`, which every page takes whole whatever it held.
     fn replace(&self, state: &mut State, scene: &Scene) {
+        state.run += 1;
         state.revision = scene.revision();
-        state.snapshot = encode_scene(scene);
+        state.snapshot = encode_scene(self.server, state.run, scene);
         state.backlog.clear();
         state.backlog_bytes = 0;
         self.broadcast(state.snapshot.clone());
@@ -119,8 +134,9 @@ pub(crate) fn encode(message: &ServerMessage<'_>) -> Utf8Bytes {
         .into()
 }
 
-fn encode_scene(scene: &Scene) -> Utf8Bytes {
+fn encode_scene(server: u64, run: u64, scene: &Scene) -> Utf8Bytes {
     encode(&ServerMessage::Scene {
+        epoch: Cow::Owned(format!("{server:016x}-{run}")),
         scene: Cow::Borrowed(scene),
     })
 }

@@ -47,10 +47,14 @@ fn error_of<T: serde::de::DeserializeOwned + std::fmt::Debug>(value: serde_json:
 #[test]
 fn hello_round_trips_through_its_pinned_json_form() {
     assert_pinned(
-        &ServerMessage::Hello { text_mode: true },
+        &ServerMessage::Hello {
+            text_mode: true,
+            max_message_bytes: 65536,
+        },
         r#"{
   "type": "hello",
-  "text_mode": true
+  "text_mode": true,
+  "max_message_bytes": 65536
 }"#,
     );
 }
@@ -73,10 +77,12 @@ fn a_scene_message_round_trips_through_its_pinned_json_form() {
 
     assert_pinned(
         &ServerMessage::Scene {
+            epoch: Cow::Borrowed("5f0c2a9e41d7b386-0"),
             scene: Cow::Owned(scene),
         },
         r#"{
   "type": "scene",
+  "epoch": "5f0c2a9e41d7b386-0",
   "scene": {
     "revision": 1,
     "surfaces": [
@@ -204,8 +210,24 @@ fn a_text_line_round_trips_through_its_pinned_json_form() {
 fn messages_reject_unknown_tags_and_fields() {
     assert!(error_of::<ServerMessage<'_>>(json!({"type": "reload"})).contains("unknown variant"));
     assert!(
-        error_of::<ServerMessage<'_>>(json!({"type": "hello", "text_mode": true, "voice": true}))
-            .contains("unknown field")
+        error_of::<ServerMessage<'_>>(json!({
+            "type": "hello",
+            "text_mode": true,
+            "max_message_bytes": 65536,
+            "voice": true
+        }))
+        .contains("unknown field")
+    );
+    assert!(
+        error_of::<ServerMessage<'_>>(json!({"type": "hello", "text_mode": true}))
+            .contains("missing field")
+    );
+    assert!(
+        error_of::<ServerMessage<'_>>(json!({
+            "type": "scene",
+            "scene": {"revision": 0, "surfaces": [], "focus": null}
+        }))
+        .contains("missing field")
     );
     assert!(
         error_of::<ServerMessage<'_>>(json!({"type": "ops", "ops": []})).contains("missing field")

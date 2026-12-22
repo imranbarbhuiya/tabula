@@ -7,10 +7,23 @@
  *
  * @typedef {object} Frame
  * @property {HTMLIFrameElement} element
- * @property {MessagePort} port Carries html into the frame.
+ * @property {MessagePort} port Carries html into the frame, and the document's word back.
  * @property {string} html Everything written to the document so far.
  * @property {boolean} streaming Whether the document is still open, so it takes more html.
+ * @property {number} loaded When the frame was created, on the clock of `performance.now()`.
+ * @property {boolean} lost Whether the document has left the frame by navigating it.
+ * @property {number} overdue The timer that shows the frame without its document's word, or 0.
+ * @property {number} reloading The timer that loads the lost document again, or 0.
  */
+
+/**
+ * How long a replacement that has been given html may stay unseen. Its document says when it
+ * has painted, but the document's scripts can keep that from being said.
+ */
+const REVEAL_TIMEOUT_MS = 3000;
+
+/** The least time between two loads of a document that leaves its frame as soon as it is in it. */
+const RELOAD_INTERVAL_MS = 1000;
 
 /** A web surface: a box on the stage that shows one model-written document. */
 export class WebSurface {
@@ -70,6 +83,7 @@ export class WebSurface {
     if (chunk === "") return;
     frame.html += chunk;
     frame.port.postMessage(chunk);
+    this.#expectReport(frame);
   }
 
   /**
@@ -80,11 +94,12 @@ export class WebSurface {
     const frame = this.#streaming();
     frame.streaming = false;
     frame.port.postMessage(null);
+    this.#expectReport(frame);
   }
 
   /**
    * Starts a new document in a fresh frame, so nothing of the old document's scripts survives.
-   * The old frame stays visible until the new one has painted.
+   * The old frame stays visible until the new one has something to show and has painted it.
    *
    * @param {string} html
    * @param {boolean} streaming Whether more of the document is to come.
@@ -93,6 +108,8 @@ export class WebSurface {
     if (this.#live !== this.#shown) discard(this.#live);
     this.#live = this.#load(html, streaming);
     this.#live.element.classList.add("incoming");
+    if (this.#shown.lost) this.#reveal(this.#live);
+    else this.#expectReport(this.#live);
   }
 
   /**
@@ -144,12 +161,28 @@ export class WebSurface {
 
     const { port1, port2 } = new MessageChannel();
     /** @type {Frame} */
-    const frame = { element, port: port1, html, streaming };
-    // The frame's origin is opaque, so no narrower target than "*" would deliver the port.
+    const frame = {
+      element,
+      port: port1,
+      html,
+      streaming,
+      loaded: performance.now(),
+      lost: false,
+      overdue: 0,
+      reloading: 0,
+    };
+    // The frame's origin is opaque, so no narrower target than "*" would deliver the port. Only
+    // the first load is the frame's own page: the document that is then written into it fires
+    // another when it is complete.
     element.addEventListener("load", () => element.contentWindow?.postMessage(null, "*", [port2]), {
       once: true,
     });
-    port1.onmessage = () => this.#reveal(frame);
+    // Whatever arrives here may have been sent by the document's scripts, so it is acted on
+    // only where the document could have brought the same about by itself.
+    port1.onmessage = ({ data }) => {
+      if (data === "painted") this.#reveal(frame);
+      else if (data === "unloading") this.#lose(frame);
+    };
 
     this.box.append(element);
     port1.postMessage(html);
@@ -157,19 +190,75 @@ export class WebSurface {
     return frame;
   }
 
-  /** @param {Frame} frame A frame that has painted its first html. */
+  /**
+   * Bounds the wait of an unseen frame for its document's word, once the document has been
+   * given something it could show.
+   *
+   * @param {Frame} frame
+   */
+  #expectReport(frame) {
+    if (frame === this.#shown || frame.overdue !== 0) return;
+    if (frame.html === "" && frame.streaming) return;
+    frame.overdue = setTimeout(() => this.#reveal(frame), REVEAL_TIMEOUT_MS);
+  }
+
+  /** @param {Frame} frame A frame that is to take the place of the one on screen. */
   #reveal(frame) {
     if (frame !== this.#live || frame === this.#shown) return;
     const hadFocus = document.activeElement === this.#shown.element;
+    clearTimeout(frame.overdue);
+    frame.overdue = 0;
     frame.element.classList.remove("incoming");
     discard(this.#shown);
     this.#shown = frame;
     if (hadFocus) this.focus();
   }
+
+  /**
+   * Takes a frame out of sight whose document has left it, and has that document loaded again
+   * unless another is already on its way.
+   *
+   * @param {Frame} frame
+   */
+  #lose(frame) {
+    if (frame.lost || (frame !== this.#live && frame !== this.#shown)) return;
+    frame.lost = true;
+    frame.element.classList.add("lost");
+    if (frame !== this.#live) {
+      this.#reveal(this.#live);
+      return;
+    }
+    const rest = frame.loaded + RELOAD_INTERVAL_MS - performance.now();
+    if (rest > 0) frame.reloading = setTimeout(() => this.#reload(frame), rest);
+    else this.#reload(frame);
+  }
+
+  /**
+   * Loads the document of a lost frame again, in a fresh frame, from all the html the scene has
+   * given it.
+   *
+   * @param {Frame} frame
+   */
+  #reload(frame) {
+    if (frame !== this.#live) return;
+    const fresh = this.#load(frame.html, frame.streaming);
+    this.#live = fresh;
+    if (frame === this.#shown) {
+      const hadFocus = document.activeElement === frame.element;
+      this.#shown = fresh;
+      if (hadFocus) this.focus();
+    } else {
+      fresh.element.classList.add("incoming");
+      this.#expectReport(fresh);
+    }
+    discard(frame);
+  }
 }
 
 /** @param {Frame} frame */
 function discard(frame) {
+  clearTimeout(frame.overdue);
+  clearTimeout(frame.reloading);
   frame.port.close();
   frame.element.remove();
 }

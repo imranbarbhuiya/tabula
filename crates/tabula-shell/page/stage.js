@@ -33,6 +33,13 @@ export class Stage {
   #entries = [];
   /** @type {string | null} */
   #focus = null;
+  /**
+   * The epoch of the scene on screen, or null when the stage holds nothing it can build on:
+   * before the first scene, and after ops it could not apply in full.
+   *
+   * @type {string | null}
+   */
+  #epoch = null;
   #root;
   #releaseFocus;
 
@@ -49,12 +56,17 @@ export class Stage {
   }
 
   /**
-   * Replaces the whole scene, keeping the frame of every surface whose document is unchanged, or
-   * was streaming and has only grown or been finished.
+   * Takes a whole scene. Revisions only grow within an epoch, so a scene of the stage's own
+   * epoch that is no newer than the stage holds nothing new, and nothing changes. Any other
+   * replaces the scene on screen, keeping the frame of every surface whose document is
+   * unchanged, or was streaming and has only grown or been finished.
    *
+   * @param {string} epoch
    * @param {Scene} scene
    */
-  reset(scene) {
+  reset(epoch, scene) {
+    if (epoch === this.#epoch && scene.revision <= this.revision) return;
+    this.#epoch = epoch;
     const previous = new Map(this.#entries.map((entry) => [entry.id, entry]));
     this.#entries = scene.surfaces.map((surface) => {
       const entry = previous.get(surface.id);
@@ -74,17 +86,25 @@ export class Stage {
   }
 
   /**
-   * Applies the ops of one patch. Throws when they do not follow the scene on screen, which
-   * leaves the stage in need of a fresh scene.
+   * Applies the ops of one patch, unless the stage is already at their revision or past it and
+   * so has applied them before. Throws when they do not follow the scene on screen, which
+   * leaves the stage in need of a scene.
    *
    * @param {number} revision The revision the ops lead to.
    * @param {Op[]} ops
    */
   apply(revision, ops) {
+    if (this.#epoch !== null && revision <= this.revision) return;
     if (revision !== this.revision + 1) {
       throw new Error(`ops lead to revision ${revision} but the stage is at ${this.revision}`);
     }
-    for (const op of ops) this.#applyOp(op);
+    try {
+      for (const op of ops) this.#applyOp(op);
+    } catch (error) {
+      // Some of the patch may have been applied, so the next scene has to be taken whole.
+      this.#epoch = null;
+      throw error;
+    }
     this.revision = revision;
   }
 
@@ -109,6 +129,8 @@ export class Stage {
       case "set_content":
         this.#show(this.#entry(op.id), op.content, true);
         this.#restack();
+        // The surface may have gained or lost the frame that its focus belongs in.
+        if (this.#focus === op.id) this.#setFocus(op.id);
         break;
       case "append_html":
         this.#view(op.id).append(op.chunk);

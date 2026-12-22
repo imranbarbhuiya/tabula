@@ -168,6 +168,7 @@ fn finish(stop_reason: StopReason, input_tokens: u64, output_tokens: u64) -> Str
         usage: Usage {
             input_tokens,
             output_tokens,
+            ..Usage::default()
         },
     }
 }
@@ -361,7 +362,18 @@ data: {"type":"message_stop"}
 
 "#;
 
-    assert_eq!(complete(stream), [finish(StopReason::EndTurn, 14682, 510)]);
+    assert_eq!(
+        complete(stream),
+        [StreamItem::Finish {
+            stop_reason: StopReason::EndTurn,
+            usage: Usage {
+                input_tokens: 14682,
+                output_tokens: 510,
+                cache_read_tokens: 4000,
+                cache_write_tokens: 0,
+            },
+        }]
+    );
 }
 
 #[test]
@@ -385,7 +397,7 @@ data: {{"type": "content_block_delta", "index": 0, "delta": {{"type": "text_delt
     assert_eq!(decoded.items, [text("Hel")]);
     let error = decoded.outcome.unwrap_err();
     assert!(
-        matches!(&error, ModelError::Overloaded { message } if message == "Overloaded"),
+        matches!(&error, ModelError::Overloaded { message, .. } if message == "Overloaded"),
         "got {error:?}"
     );
     assert!(error.is_retryable());

@@ -89,28 +89,41 @@ impl Runtime {
 struct Page {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     text_mode: bool,
+    max_message_bytes: usize,
+    /// The epoch of `scene`. Empty until the first scene, which no server's epoch is.
+    epoch: String,
     scene: Scene,
     scenes_received: usize,
+    /// How many of the scenes received replaced what the page held.
+    scenes_taken: usize,
     captions: Vec<Caption>,
 }
 
 impl Page {
     /// Connects and reads as far as the first scene.
     async fn connect(addr: SocketAddr) -> Self {
-        let (mut socket, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
-        let ServerMessage::Hello { text_mode } = read(&mut socket).await else {
-            panic!("the first message must be hello");
-        };
-        let ServerMessage::Scene { scene } = read(&mut socket).await else {
-            panic!("the second message must be the scene");
-        };
-        Self {
+        let (socket, text_mode, max_message_bytes) = open(addr).await;
+        let mut page = Self {
             socket,
             text_mode,
-            scene: scene.into_owned(),
-            scenes_received: 1,
+            max_message_bytes,
+            epoch: String::new(),
+            scene: Scene::default(),
+            scenes_received: 0,
+            scenes_taken: 0,
             captions: Vec::new(),
-        }
+        };
+        page.step().await;
+        assert_eq!(
+            page.scenes_received, 1,
+            "the second message must be the scene"
+        );
+        page
+    }
+
+    /// Connects again as a page does that lost its connection: it still holds its scene.
+    async fn reconnect(&mut self, addr: SocketAddr) {
+        (self.socket, self.text_mode, self.max_message_bytes) = open(addr).await;
     }
 
     /// Takes in one message. Ops that do not follow the page's scene fail the test, as they
@@ -118,11 +131,18 @@ impl Page {
     async fn step(&mut self) {
         match read(&mut self.socket).await {
             ServerMessage::Hello { .. } => panic!("hello is sent once"),
-            ServerMessage::Scene { scene } => {
-                self.scene = scene.into_owned();
+            ServerMessage::Scene { epoch, scene } => {
                 self.scenes_received += 1;
+                if epoch != self.epoch || scene.revision() > self.scene.revision() {
+                    self.epoch = epoch.into_owned();
+                    self.scene = scene.into_owned();
+                    self.scenes_taken += 1;
+                }
             }
             ServerMessage::Ops { revision, ops } => {
+                if revision <= self.scene.revision() {
+                    return;
+                }
                 let patch = Patch {
                     base: self.scene.revision(),
                     ops: ops.into_owned(),
@@ -143,6 +163,18 @@ impl Page {
         self.socket.send(Message::text(json)).await.unwrap();
     }
 
+    /// Waits for the server to end the connection, with or without a close frame.
+    async fn ended(&mut self) {
+        loop {
+            let message = timeout(PATIENCE, self.socket.next())
+                .await
+                .expect("the server should end the connection");
+            if matches!(message, None | Some(Err(_) | Ok(Message::Close(_)))) {
+                return;
+            }
+        }
+    }
+
     /// The close frame the server ends the connection with.
     async fn closed(&mut self) -> (CloseCode, String) {
         loop {
@@ -157,6 +189,20 @@ impl Page {
             }
         }
     }
+}
+
+/// Opens a socket and reads the greeting: whether text mode is on, and the largest message the
+/// server takes.
+async fn open(addr: SocketAddr) -> (WebSocketStream<MaybeTlsStream<TcpStream>>, bool, usize) {
+    let (mut socket, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    let ServerMessage::Hello {
+        text_mode,
+        max_message_bytes,
+    } = read(&mut socket).await
+    else {
+        panic!("the first message must be hello");
+    };
+    (socket, text_mode, max_message_bytes)
 }
 
 async fn read(socket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> ServerMessage<'static> {
@@ -178,10 +224,17 @@ async fn status_as(addr: SocketAddr, host: &str, path: &str) -> String {
     request(addr, path, &format!("Host: {host}\r\n")).await.0
 }
 
-/// Sends a request to `addr` with `host_lines` as its `Host` headers, however many those are.
-async fn request(addr: SocketAddr, path: &str, host_lines: &str) -> (String, String, String) {
+/// The status line of the response to a request that a browser sends to fill a frame, on behalf
+/// of a document that is `site` to the server.
+async fn status_for_a_frame(addr: SocketAddr, path: &str, site: &str) -> String {
+    let headers = format!("Host: {addr}\r\nSec-Fetch-Dest: iframe\r\nSec-Fetch-Site: {site}\r\n");
+    request(addr, path, &headers).await.0
+}
+
+/// Sends a request to `addr` with `headers` as its header lines, `Host` among them or not.
+async fn request(addr: SocketAddr, path: &str, headers: &str) -> (String, String, String) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let request = format!("GET {path} HTTP/1.1\r\n{host_lines}Connection: close\r\n\r\n");
+    let request = format!("GET {path} HTTP/1.1\r\n{headers}Connection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut response = String::new();
     timeout(PATIENCE, stream.read_to_string(&mut response))
@@ -368,6 +421,87 @@ async fn a_page_that_reconnects_gets_the_latest_scene() {
 }
 
 #[tokio::test]
+async fn a_page_that_reconnects_can_tell_that_it_already_has_the_scene() {
+    let shell = shell(false).await;
+    let mut runtime = Runtime::new(&shell);
+    let mut page = Page::connect(shell.local_addr()).await;
+
+    runtime.apply(vec![Op::Open {
+        surface: streaming_surface("notes", "<p>one</p>"),
+    }]);
+    for _ in 0..20 {
+        runtime.apply(vec![append("notes", "<p>more</p>")]);
+    }
+    page.reach(runtime.scene.revision()).await;
+    let epoch = page.epoch.clone();
+
+    // The catch-up is an older scene and every op since, all of which the page has applied.
+    page.reconnect(shell.local_addr()).await;
+    runtime.apply(vec![Op::FinishHtml { id: id("notes") }]);
+    page.reach(runtime.scene.revision()).await;
+    assert_eq!(page.scene, runtime.scene);
+    assert_eq!(page.epoch, epoch);
+    assert_eq!(page.scenes_received, 2);
+    assert_eq!(
+        page.scenes_taken, 1,
+        "the scene sent on reconnecting was one the page already had"
+    );
+
+    // The same once the document is complete and nothing more is happening.
+    page.reconnect(shell.local_addr()).await;
+    runtime.apply(vec![Op::Focus {
+        id: Some(id("notes")),
+    }]);
+    page.reach(runtime.scene.revision()).await;
+    assert_eq!(page.scene, runtime.scene);
+    assert_eq!((page.scenes_received, page.scenes_taken), (3, 1));
+}
+
+#[tokio::test]
+async fn a_scene_set_whole_starts_an_epoch_and_is_taken_at_any_revision() {
+    let shell = shell(false).await;
+    let mut runtime = Runtime::new(&shell);
+    let mut page = Page::connect(shell.local_addr()).await;
+
+    for title in ["one", "two", "three"] {
+        runtime.apply(vec![Op::Open {
+            surface: web_surface(title, "<p>before</p>"),
+        }]);
+    }
+    page.reach(runtime.scene.revision()).await;
+    let before = page.epoch.clone();
+
+    // A scene restored from elsewhere, at a revision the page is already past.
+    let mut restored = Runtime::new(&shell);
+    restored.apply_unreported(vec![Op::Open {
+        surface: web_surface("notes", "<p>restored</p>"),
+    }]);
+    assert!(restored.scene.revision() < page.scene.revision());
+    shell.handle.set_scene(&restored.scene);
+
+    page.step().await;
+    assert_eq!(page.scene, restored.scene);
+    assert_ne!(page.epoch, before);
+    assert_eq!(page.scenes_taken, 2);
+
+    // A page that was away while it happened is told the same on its return.
+    let mut returning = Page::connect(shell.local_addr()).await;
+    assert_eq!(returning.epoch, page.epoch);
+    restored.apply(vec![Op::Raise { id: id("notes") }]);
+    returning.reach(restored.scene.revision()).await;
+    assert_eq!(returning.scene, restored.scene);
+}
+
+#[tokio::test]
+async fn two_servers_never_share_an_epoch() {
+    let first = Page::connect(shell(false).await.local_addr()).await;
+    let second = Page::connect(shell(false).await.local_addr()).await;
+    assert!(!first.epoch.is_empty());
+    assert_ne!(first.epoch, second.epoch);
+    assert_eq!(first.scene.revision(), second.scene.revision());
+}
+
+#[tokio::test]
 async fn a_long_stream_is_folded_into_the_scene_a_new_page_starts_from() {
     let shell = shell(false).await;
     let mut runtime = Runtime::new(&shell);
@@ -416,9 +550,11 @@ async fn a_page_that_falls_behind_is_started_again_from_a_scene() {
         runtime.apply(vec![append("notes", "<i>.</i>")]);
     }
 
+    let epoch = page.epoch.clone();
     page.reach(runtime.scene.revision()).await;
     assert_eq!(page.scene, runtime.scene);
     assert_eq!(page.scenes_received, 2);
+    assert_eq!(page.epoch, epoch, "falling behind is not a new epoch");
 }
 
 #[tokio::test]
@@ -426,6 +562,7 @@ async fn a_scene_the_ops_do_not_lead_to_is_sent_whole() {
     let shell = shell(false).await;
     let mut runtime = Runtime::new(&shell);
     let mut page = Page::connect(shell.local_addr()).await;
+    let epoch = page.epoch.clone();
 
     runtime.apply_unreported(vec![Op::Open {
         surface: web_surface("notes", "<p>missed</p>"),
@@ -435,6 +572,7 @@ async fn a_scene_the_ops_do_not_lead_to_is_sent_whole() {
     page.reach(runtime.scene.revision()).await;
     assert_eq!(page.scene, runtime.scene);
     assert_eq!(page.scenes_received, 2);
+    assert_ne!(page.epoch, epoch);
 }
 
 #[tokio::test]
@@ -492,6 +630,65 @@ async fn typed_lines_reach_the_runtime_in_text_mode() {
         timeout(PATIENCE, lines.recv()).await.unwrap().as_deref(),
         Some("thanks")
     );
+}
+
+#[tokio::test]
+async fn lines_nobody_reads_hold_up_neither_the_scene_nor_each_other() {
+    let mut shell = shell(true).await;
+    let mut runtime = Runtime::new(&shell);
+    let mut lines = shell.lines.take().unwrap();
+    let mut page = Page::connect(shell.local_addr()).await;
+
+    // More than the runtime's queue holds, so the server is left with one it cannot hand over.
+    let typed: Vec<String> = (0..70).map(|n| format!("line {n}")).collect();
+    for line in &typed {
+        page.send(&format!(r#"{{"type":"text","line":"{line}"}}"#))
+            .await;
+    }
+    timeout(PATIENCE, async {
+        while lines.len() < lines.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the queue should fill");
+
+    runtime.apply(vec![Op::Open {
+        surface: streaming_surface("notes", ""),
+    }]);
+    for _ in 0..40 {
+        runtime.apply(vec![append("notes", "<p>still arriving</p>")]);
+    }
+    page.reach(runtime.scene.revision()).await;
+    assert_eq!(page.scene, runtime.scene);
+
+    for line in &typed {
+        assert_eq!(
+            timeout(PATIENCE, lines.recv()).await.unwrap().as_ref(),
+            Some(line)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_message_over_the_limit_the_greeting_names_ends_the_connection() {
+    let mut shell = shell(true).await;
+    let mut lines = shell.lines.take().unwrap();
+    let message_of = |bytes: usize| {
+        let line = "a".repeat(bytes - r#"{"type":"text","line":""}"#.len());
+        format!(r#"{{"type":"text","line":"{line}"}}"#)
+    };
+
+    let mut page = Page::connect(shell.local_addr()).await;
+    let limit = page.max_message_bytes;
+    assert_eq!(limit, 64 * 1024);
+    page.send(&message_of(limit)).await;
+    let line = timeout(PATIENCE, lines.recv()).await.unwrap().unwrap();
+    assert_eq!(line.len() + r#"{"type":"text","line":""}"#.len(), limit);
+
+    page.send(&message_of(limit + 1)).await;
+    page.ended().await;
+    assert!(lines.try_recv().is_err(), "the line over the limit is lost");
 }
 
 #[tokio::test]
@@ -705,14 +902,111 @@ async fn a_surface_document_is_served_sandboxed_and_cut_off_from_the_network() {
 }
 
 #[tokio::test]
+async fn a_navigation_a_surface_starts_is_answered_with_no_content() {
+    let shell = shell(false).await;
+    let addr = shell.local_addr();
+
+    // The shell page loading a surface's frame.
+    assert_eq!(
+        status_for_a_frame(addr, "/surface", "same-origin").await,
+        "HTTP/1.1 200 OK"
+    );
+
+    // A surface's document reloading, following a link or redirecting: its origin is opaque,
+    // which a browser reports as cross-site.
+    for path in ["/surface", "/surface?again", "/page2.html", "/", "/main.js"] {
+        assert_eq!(
+            status_for_a_frame(addr, path, "cross-site").await,
+            "HTTP/1.1 204 No Content",
+            "{path}"
+        );
+    }
+    // Nothing but a surface's document belongs in a frame, whoever asks.
+    assert_eq!(
+        status_for_a_frame(addr, "/", "same-origin").await,
+        "HTTP/1.1 204 No Content"
+    );
+    let cross_site =
+        format!("Host: {addr}\r\nSec-Fetch-Dest: iframe\r\nSec-Fetch-Site: cross-site\r\n");
+    let (_, headers, body) = request(addr, "/surface", &cross_site).await;
+    assert!(body.is_empty());
+    assert!(!headers.contains("content-security-policy"));
+
+    // Requests that fill no frame are answered as ever, with fetch metadata or without.
+    for (path, dest, site) in [
+        ("/", "document", "none"),
+        ("/main.js", "script", "same-origin"),
+        ("/surface", "document", "cross-site"),
+    ] {
+        let headers =
+            format!("Host: {addr}\r\nSec-Fetch-Dest: {dest}\r\nSec-Fetch-Site: {site}\r\n");
+        assert_eq!(
+            request(addr, path, &headers).await.0,
+            "HTTP/1.1 200 OK",
+            "{path} as {dest}"
+        );
+    }
+    assert_eq!(get(addr, "/surface").await.0, "HTTP/1.1 200 OK");
+}
+
+#[tokio::test]
 async fn shutting_down_closes_pages_and_ends_the_lines() {
     let mut shell = shell(true).await;
     let mut lines = shell.lines.take().unwrap();
     let mut page = Page::connect(shell.local_addr()).await;
 
-    timeout(PATIENCE, shell.shutdown()).await.unwrap().unwrap();
+    timeout(PATIENCE, shell.shutdown()).await.unwrap();
 
     assert_eq!(page.closed().await.0, CloseCode::Away);
+    assert_eq!(timeout(PATIENCE, lines.recv()).await.unwrap(), None);
+}
+
+/// Opens a connection and sends part of a request, as a client does that then stops. The
+/// connection is one the server has already taken when this returns.
+async fn half_sent_request(addr: SocketAddr) -> TcpStream {
+    let mut stalled = TcpStream::connect(addr).await.unwrap();
+    stalled
+        .write_all(b"GET / HTTP/1.1\r\nHost: ")
+        .await
+        .unwrap();
+    // Connections are taken in the order they were made, so this one was taken first.
+    assert_eq!(get(addr, "/").await.0, "HTTP/1.1 200 OK");
+    stalled
+}
+
+/// Waits for the server to end a connection it never answered.
+async fn cut_off(mut stalled: TcpStream) {
+    let mut answer = Vec::new();
+    // A reset says as much as an orderly end.
+    let _ = timeout(PATIENCE, stalled.read_to_end(&mut answer))
+        .await
+        .expect("the server should end the connection");
+    assert!(answer.is_empty());
+}
+
+#[tokio::test]
+async fn shutting_down_does_not_wait_for_a_request_that_never_ends() {
+    let mut shell = shell(true).await;
+    let mut lines = shell.lines.take().unwrap();
+    let stalled = half_sent_request(shell.local_addr()).await;
+
+    timeout(PATIENCE, shell.shutdown())
+        .await
+        .expect("shutting down should not wait for a client that has stopped sending");
+
+    cut_off(stalled).await;
+    assert_eq!(timeout(PATIENCE, lines.recv()).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn dropping_the_shell_cuts_off_a_request_that_never_ends() {
+    let mut shell = shell(true).await;
+    let mut lines = shell.lines.take().unwrap();
+    let stalled = half_sent_request(shell.local_addr()).await;
+
+    drop(shell);
+
+    cut_off(stalled).await;
     assert_eq!(timeout(PATIENCE, lines.recv()).await.unwrap(), None);
 }
 
