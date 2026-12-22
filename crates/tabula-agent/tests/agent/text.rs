@@ -1238,6 +1238,98 @@ async fn a_refusal_forgets_no_further_back_than_the_results_of_calls() {
 }
 
 #[tokio::test]
+async fn a_refusal_forgets_the_line_that_joined_the_results_of_calls_past_the_limit() {
+    let mut script: Vec<Vec<StreamItem>> = (1..=10)
+        .map(|turn| lights_turn(&format!("call_{turn}")))
+        .collect();
+    script.push(vec![finish(StopReason::Refusal)]);
+    script.push(vec![text("Noon."), finish(StopReason::EndTurn)]);
+    let model = ScriptedModel::new(script);
+    let mut session = connect(model.clone()).await;
+
+    // Told to stop, the model calls once more. That call is answered and the model is left
+    // alone, so the answer waits for whatever comes next.
+    say(&session, "lights").await;
+    expect(&mut session, [heard("lights")]).await;
+    carry_out_turns(&mut session, 1..=8).await;
+    eventually(
+        "the model to call tools once more after it was told",
+        || model.requests().len() == 10,
+    )
+    .await;
+
+    say(&session, "and do the bad thing").await;
+    expect(&mut session, [heard("and do the bad thing")]).await;
+    expect(&mut session, refused()).await;
+
+    say(&session, "what time is it").await;
+    expect(&mut session, [heard("what time is it")]).await;
+    expect(&mut session, spoken(&["Noon."])).await;
+
+    let requests = model.requests();
+    assert_eq!(
+        requests[10].messages.last(),
+        Some(&user(vec![
+            result("call_10", TOO_MANY_IN_A_ROW, true),
+            said("and do the bad thing"),
+        ])),
+        "the line was refused in one message with the result"
+    );
+    let after = &requests[11].messages;
+    assert_eq!(
+        after[after.len() - 2..],
+        [
+            user(vec![result("call_10", TOO_MANY_IN_A_ROW, true)]),
+            user(vec![said("what time is it")]),
+        ],
+        "the call keeps its result, and the refused line is gone"
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_forgets_the_line_typed_while_a_call_was_open() {
+    let model = ScriptedModel::new([
+        vec![lights("call_1", true), finish(StopReason::ToolUse)],
+        vec![finish(StopReason::Refusal)],
+        vec![text("They are on."), finish(StopReason::EndTurn)],
+    ]);
+    let mut session = connect(model.clone()).await;
+
+    say(&session, "lights").await;
+    expect(&mut session, [heard("lights")]).await;
+    assert!(matches!(next(&mut session).await, Event::ToolCall { .. }));
+    // The line arrives before the result of the call does, and waits for it.
+    say(&session, "and do the bad thing").await;
+    expect(&mut session, [heard("and do the bad thing")]).await;
+    answer(&session, "call_1", json!("on")).await;
+    expect(&mut session, refused()).await;
+
+    say(&session, "are they on?").await;
+    expect(&mut session, [heard("are they on?")]).await;
+    expect(&mut session, spoken(&["They are on."])).await;
+
+    let requests = model.requests();
+    assert_eq!(
+        requests[1].messages.last(),
+        Some(&user(vec![
+            said("and do the bad thing"),
+            result("call_1", "on", false),
+        ])),
+        "the line was refused in one message with the result"
+    );
+    assert_eq!(
+        requests[2].messages,
+        [
+            user(vec![said("lights")]),
+            assistant(vec![lights_block("call_1", true)]),
+            user(vec![result("call_1", "on", false)]),
+            user(vec![said("are they on?")]),
+        ],
+        "the call keeps its result, and the refused line is gone"
+    );
+}
+
+#[tokio::test]
 async fn a_refusal_after_a_call_takes_back_what_was_said_before_the_call() {
     let model = ScriptedModel::new([
         vec![

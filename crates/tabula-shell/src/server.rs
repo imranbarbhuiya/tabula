@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::Router;
@@ -48,6 +48,10 @@ const DELIVERY_TIMEOUT: Duration = Duration::from_millis(500);
 /// How long to leave the listener alone after it fails for a reason of the machine's, such as
 /// having no file descriptor to spare, rather than of one connection's.
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);
+
+/// The longest side of a stage that is believed, in CSS pixels. An 8K screen is 7680 wide, and
+/// a browser zoomed out as far as it goes makes four times that of it, which is still less.
+const MAX_STAGE_SIDE: u32 = 32_768;
 
 const SEC_FETCH_DEST: HeaderName = HeaderName::from_static("sec-fetch-dest");
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
@@ -150,11 +154,11 @@ impl Shell {
         let (stopping, stopped) = watch::channel(false);
         let (sockets_tx, sockets_rx) = mpsc::channel(SOCKET_BACKLOG);
 
-        let stage = Arc::new(Mutex::new(None));
+        let stages = Arc::new(Mutex::new(Stages::default()));
         let page = Page {
             feed: Arc::clone(&feed),
             lines: lines_tx,
-            stage: Arc::clone(&stage),
+            stages: Arc::clone(&stages),
             stopped,
         };
         let server = tokio::spawn(serve(
@@ -165,7 +169,7 @@ impl Shell {
         ));
 
         Ok(Self {
-            handle: ShellHandle { feed, stage },
+            handle: ShellHandle { feed, stages },
             lines: lines_rx,
             local_addr,
             stopping,
@@ -202,7 +206,7 @@ impl Drop for Shell {
 #[derive(Clone)]
 pub struct ShellHandle {
     feed: Arc<Feed>,
-    stage: Arc<Mutex<Option<StageSize>>>,
+    stages: Arc<Mutex<Stages>>,
 }
 
 impl std::fmt::Debug for ShellHandle {
@@ -243,14 +247,66 @@ impl ShellHandle {
         self.feed.standing(text);
     }
 
-    /// How large the stage is that surfaces are placed in, as a page last reported it. `None`
-    /// until a page has.
+    /// How large the stage is that surfaces are placed in. `None` until a page has said.
     ///
     /// With several pages connected this is the size of whichever reported last, on connecting
-    /// or on being resized. It is kept when that page leaves, since the screen it was on is
-    /// most likely still the screen.
+    /// or on being resized. A page that leaves takes its report with it, and the latest of the
+    /// others' counts again. Once no page that reported is connected, the size stays what it
+    /// last was, since the screen that page was on is most likely still the screen.
     pub fn stage_size(&self) -> Option<StageSize> {
-        *self.stage.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.stages).believed
+    }
+}
+
+/// What pages have said of how large their stages are.
+#[derive(Debug, Default)]
+struct Stages {
+    /// The stage of every connected page that has reported one, the latest report last.
+    reported: Vec<(u64, StageSize)>,
+    /// The latest report among the pages that are connected, and what that last was once
+    /// none of them is.
+    believed: Option<StageSize>,
+    /// How many pages have connected so far, which numbers the next one.
+    pages: u64,
+}
+
+fn lock(stages: &Mutex<Stages>) -> MutexGuard<'_, Stages> {
+    stages.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One connected page among those whose stages are known. Its report is forgotten when it
+/// is dropped, which is when the page's connection ends, however it ends.
+struct Seat {
+    stages: Arc<Mutex<Stages>>,
+    page: u64,
+}
+
+impl Seat {
+    fn take(stages: &Arc<Mutex<Stages>>) -> Self {
+        let mut known = lock(stages);
+        known.pages += 1;
+        Self {
+            stages: Arc::clone(stages),
+            page: known.pages,
+        }
+    }
+
+    /// Takes in the size this page says its stage has, which is the latest report from now on.
+    fn report(&self, size: StageSize) {
+        let mut stages = lock(&self.stages);
+        stages.reported.retain(|(page, _)| *page != self.page);
+        stages.reported.push((self.page, size));
+        stages.believed = Some(size);
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut stages = lock(&self.stages);
+        stages.reported.retain(|(page, _)| *page != self.page);
+        if let Some((_, latest)) = stages.reported.last() {
+            stages.believed = Some(*latest);
+        }
     }
 }
 
@@ -258,7 +314,7 @@ impl ShellHandle {
 struct Page {
     feed: Arc<Feed>,
     lines: Option<mpsc::Sender<String>>,
-    stage: Arc<Mutex<Option<StageSize>>>,
+    stages: Arc<Mutex<Stages>>,
     stopped: watch::Receiver<bool>,
 }
 
@@ -287,7 +343,7 @@ async fn serve(
             () = &mut stop => break,
             () = until_no_one_reads(&page.lines), if text_mode => {
                 text_mode = false;
-                page.feed.text_mode(false);
+                page.feed.text_mode_ended();
             }
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
@@ -478,9 +534,10 @@ struct Outbox {
 }
 
 async fn connection(mut socket: WebSocket, page: Page) {
+    let seat = Seat::take(&page.stages);
     let mut outbox = Outbox::default();
     let stopped = tokio::select! {
-        () = mirror(&mut socket, &page, &mut outbox) => false,
+        () = mirror(&mut socket, &page, &seat, &mut outbox) => false,
         () = until_stopped(page.stopped.clone()) => true,
     };
     if stopped {
@@ -531,7 +588,7 @@ async fn send_all(
 }
 
 /// Keeps one page on the current scene until it leaves or breaks the protocol.
-async fn mirror(socket: &mut WebSocket, page: &Page, outbox: &mut Outbox) {
+async fn mirror(socket: &mut WebSocket, page: &Page, seat: &Seat, outbox: &mut Outbox) {
     let hello = encode(&ServerMessage::Hello {
         text_mode: page.takes_lines(),
         max_message_bytes: MAX_CLIENT_MESSAGE_BYTES,
@@ -573,7 +630,7 @@ async fn mirror(socket: &mut WebSocket, page: &Page, outbox: &mut Outbox) {
                     }
                 }
                 message = socket.recv(), if waiting.is_none() => match message {
-                    Some(Ok(Message::Text(text))) => match receive(page, &text) {
+                    Some(Ok(Message::Text(text))) => match receive(page, seat, &text) {
                         Ok(unsent) => waiting = unsent,
                         Err(refusal) => {
                             close(socket, close_code::POLICY, refusal).await;
@@ -594,7 +651,7 @@ async fn mirror(socket: &mut WebSocket, page: &Page, outbox: &mut Outbox) {
 
 /// Takes in one message from a page. Gives back a typed line that the runtime has no room for
 /// yet, and the reason when the message is one to end the connection over.
-fn receive(page: &Page, text: &str) -> Result<Option<String>, &'static str> {
+fn receive(page: &Page, seat: &Seat, text: &str) -> Result<Option<String>, &'static str> {
     let Ok(message) = serde_json::from_str::<ClientMessage>(text) else {
         return Err("not a message the shell knows");
     };
@@ -616,7 +673,10 @@ fn receive(page: &Page, text: &str) -> Result<Option<String>, &'static str> {
             if size.width == 0 || size.height == 0 {
                 return Err("a stage is at least a pixel each way");
             }
-            *page.stage.lock().unwrap_or_else(PoisonError::into_inner) = Some(size);
+            if size.width > MAX_STAGE_SIDE || size.height > MAX_STAGE_SIDE {
+                return Err("a stage is at most 32768 pixels each way");
+            }
+            seat.report(size);
             Ok(None)
         }
     }

@@ -50,8 +50,8 @@ const connection = new Connection(
         reported = "";
         reportStage();
         break;
-      case "text_mode":
-        textLine.toggle(message.on);
+      case "text_mode_ended":
+        textLine.toggle(false);
         reportStage();
         break;
       case "standing":

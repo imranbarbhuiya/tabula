@@ -193,7 +193,7 @@ fn calls(words: &str, calls: Vec<(&str, Value)>) -> Vec<StreamItem> {
 
 /// What the front model says and does: one answer to each of two lines, each followed by a
 /// word once its document is on screen. The guide is written a second time because the
-/// arrangement gave it a new shape, and that ends without a word.
+/// arrangement gave it a new shape, which the front model is not asked about.
 fn front() -> ScriptedModel {
     ScriptedModel::new([
         calls(
@@ -233,9 +233,7 @@ fn front() -> ScriptedModel {
             ],
         ),
         says("Five minutes, counting down."),
-        // The timer is the shorter document, so it is the first of the two to be finished.
         says("The timer is running."),
-        vec![finish(StopReason::EndTurn)],
     ])
 }
 

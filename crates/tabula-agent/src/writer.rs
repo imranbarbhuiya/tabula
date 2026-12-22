@@ -231,23 +231,31 @@ fn describe(placement: &Placement, stage: Option<StageSize>) -> String {
     };
     match placement {
         Placement::Fullscreen if stage.is_some() => format!(
-            "the surface fills the whole screen, which makes its viewport about {aspect:.1} \
-             times as wide as it is tall."
+            "the surface fills the whole screen, which makes its viewport {}.",
+            shape(aspect)
         ),
         Placement::Fullscreen => format!("the surface fills the whole screen{television}."),
-        Placement::Region(region) => {
-            let shape = region.w() * aspect / region.h();
-            format!(
-                "the surface is a region of the screen{television}. It covers {}% of the \
-                 screen's width and {}% of its height, with its left edge {}% of the way across \
-                 and its top edge {}% of the way down, which makes its viewport about \
-                 {shape:.1} times as wide as it is tall.",
-                percent(region.w()),
-                percent(region.h()),
-                percent(region.x()),
-                percent(region.y()),
-            )
-        }
+        Placement::Region(region) => format!(
+            "the surface is a region of the screen{television}. It covers {}% of the screen's \
+             width and {}% of its height, with its left edge {}% of the way across and its top \
+             edge {}% of the way down, which makes its viewport {}.",
+            percent(region.w()),
+            percent(region.h()),
+            percent(region.x()),
+            percent(region.y()),
+            shape(region.w() * aspect / region.h()),
+        ),
+    }
+}
+
+/// The shape of a viewport that is `aspect` times as wide as it is tall, said by its longer
+/// side: a tall one would otherwise come to a share of one that rounds to nothing.
+fn shape(aspect: f64) -> String {
+    if aspect < 1.0 {
+        let tall = 1.0 / aspect;
+        format!("about {tall:.1} times as tall as it is wide")
+    } else {
+        format!("about {aspect:.1} times as wide as it is tall")
     }
 }
 
@@ -302,6 +310,8 @@ pub(crate) enum Failure {
     BrokeOff,
     TooSlow,
     Empty,
+    /// The model ran into its output limit where a document that stops short is of no use.
+    CutOff,
     Other,
 }
 
@@ -316,6 +326,7 @@ impl Failure {
             Self::BrokeOff => "the writing broke off before the end",
             Self::TooSlow => "the writer took too long",
             Self::Empty => "the writer wrote nothing",
+            Self::CutOff => "the writing ran into the length limit before the end",
             Self::Other => "something went wrong while writing",
         }
     }
@@ -458,10 +469,42 @@ mod tests {
             message.contains(
                 "It covers 50% of the screen's width and 100% of its height, with its left edge \
                  50% of the way across and its top edge 0% of the way down, which makes its \
-                 viewport about 0.9 times as wide as it is tall."
+                 viewport about 1.1 times as tall as it is wide."
             ),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_tall_shape_is_described_by_how_much_taller_than_wide_it_is() {
+        // A stage ten times as tall as it is wide, and a tenth of its width from top to bottom.
+        let stage = Some(StageSize {
+            width: 400,
+            height: 4000,
+        });
+        let column = Placement::Region(Region::new(0.0, 0.0, 0.1, 1.0).unwrap());
+        let told = |placement| {
+            Commission {
+                stage,
+                ..commission(placement, None)
+            }
+            .message()
+        };
+
+        let whole = told(Placement::Fullscreen);
+        assert!(
+            whole.contains("which makes its viewport about 10.0 times as tall as it is wide."),
+            "{whole}"
+        );
+        let narrow = told(column);
+        assert!(
+            narrow.contains("which makes its viewport about 100.0 times as tall as it is wide."),
+            "{narrow}"
+        );
+        assert!(!narrow.contains("times as wide as it is tall"), "{narrow}");
+        // A square is as wide as it is tall, and is said the usual way round.
+        assert_eq!(shape(1.0), "about 1.0 times as wide as it is tall");
+        assert_eq!(shape(0.5), "about 2.0 times as tall as it is wide");
     }
 
     #[test]

@@ -99,9 +99,9 @@ struct Page {
     captions: Vec<Caption>,
     /// Every standing message the page was sent, the last being the one it shows.
     standing: Vec<Option<String>>,
-    /// Every time the page was told after its greeting whether text mode is on, with how many
-    /// scenes it had received by then.
-    told_text_mode: Vec<(usize, bool)>,
+    /// How many scenes the page had received each time it was told, after its greeting, that
+    /// text mode had ended.
+    told_text_mode_ended: Vec<usize>,
 }
 
 impl Page {
@@ -118,7 +118,7 @@ impl Page {
             scenes_taken: 0,
             captions: Vec::new(),
             standing: Vec::new(),
-            told_text_mode: Vec::new(),
+            told_text_mode_ended: Vec::new(),
         };
         page.step().await;
         assert_eq!(
@@ -163,9 +163,9 @@ impl Page {
             }
             ServerMessage::Caption(caption) => self.captions.push(caption),
             ServerMessage::Standing { text } => self.standing.push(text),
-            ServerMessage::TextMode { on } => {
-                self.text_mode = on;
-                self.told_text_mode.push((self.scenes_received, on));
+            ServerMessage::TextModeEnded {} => {
+                self.text_mode = false;
+                self.told_text_mode_ended.push(self.scenes_received);
             }
         }
     }
@@ -765,87 +765,144 @@ async fn a_page_that_falls_behind_still_learns_that_text_mode_ended() {
     }
 
     page.reach(runtime.scene.revision()).await;
-    page.until(|page| page.told_text_mode.contains(&(2, false)))
+    page.until(|page| page.told_text_mode_ended.contains(&2))
         .await;
     assert!(!page.text_mode);
 }
 
+/// Waits until the shell takes the stage to be of `size`.
+async fn stage_becomes(shell: &Shell, size: StageSize) {
+    let reported = async {
+        while shell.handle.stage_size() != Some(size) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(PATIENCE, reported).await.unwrap_or_else(|_| {
+        panic!(
+            "the stage never became {size:?}, it is {:?}",
+            shell.handle.stage_size()
+        )
+    });
+}
+
+const TELEVISION: StageSize = StageSize {
+    width: 1920,
+    height: 1080,
+};
+const WINDOW: StageSize = StageSize {
+    width: 1280,
+    height: 633,
+};
+
 #[tokio::test]
-async fn the_stage_is_as_large_as_a_page_last_said() {
+async fn the_stage_is_as_large_as_the_latest_report_of_a_page_that_is_still_connected() {
     let shell = shell(false).await;
     let addr = shell.local_addr();
     assert_eq!(shell.handle.stage_size(), None);
-    let reported = |size: StageSize| {
-        let handle = shell.handle.clone();
-        async move {
-            timeout(PATIENCE, async {
-                while handle.stage_size() != Some(size) {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("the stage never became {size:?}"));
-        }
-    };
 
     // A page says how large its stage is whether or not text mode is on.
     let mut television = Page::connect(addr).await;
     television
         .send(r#"{"type":"stage","width":1920,"height":1080}"#)
         .await;
-    reported(StageSize {
-        width: 1920,
-        height: 1080,
-    })
-    .await;
+    stage_becomes(&shell, TELEVISION).await;
 
-    // With several pages, the one that said last is believed, and is still once it has left.
+    // With several pages, the one that said last is believed.
     let mut window = Page::connect(addr).await;
     window
         .send(r#"{"type":"stage","width":1280,"height":633}"#)
         .await;
-    let small = StageSize {
-        width: 1280,
-        height: 633,
+    stage_becomes(&shell, WINDOW).await;
+
+    // A page that is resized has said last again.
+    television
+        .send(r#"{"type":"stage","width":1920,"height":1000}"#)
+        .await;
+    let shorter = StageSize {
+        width: 1920,
+        height: 1000,
     };
-    reported(small).await;
+    stage_becomes(&shell, shorter).await;
+    window
+        .send(r#"{"type":"stage","width":1280,"height":633}"#)
+        .await;
+    stage_becomes(&shell, WINDOW).await;
+
+    // The window leaves, and takes its report with it: the television is still the screen.
     window.socket.close(None).await.unwrap();
     window.ended().await;
-    assert_eq!(shell.handle.stage_size(), Some(small));
+    stage_becomes(&shell, shorter).await;
 
-    // A stage of no size is no stage, and the last one that was said stands.
-    television
-        .send(r#"{"type":"stage","width":1920,"height":0}"#)
-        .await;
-    assert_eq!(
-        television.closed().await,
-        (
-            CloseCode::Policy,
-            "a stage is at least a pixel each way".to_owned()
-        )
-    );
-    assert_eq!(shell.handle.stage_size(), Some(small));
+    // Once no page is connected, the stage stays what it last was.
+    television.socket.close(None).await.unwrap();
+    television.ended().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(shell.handle.stage_size(), Some(shorter));
 }
 
 #[tokio::test]
-async fn the_band_of_the_text_line_is_switched_by_an_attribute_the_page_sets() {
-    let shell = shell(true).await;
-    let addr = shell.local_addr();
+async fn a_stage_of_no_size_or_of_no_screens_size_is_refused() {
+    let refusals = [
+        (
+            r#"{"type":"stage","width":1920,"height":0}"#,
+            "a stage is at least a pixel each way",
+        ),
+        (
+            r#"{"type":"stage","width":0,"height":1080}"#,
+            "a stage is at least a pixel each way",
+        ),
+        (
+            r#"{"type":"stage","width":4294967295,"height":1}"#,
+            "a stage is at most 32768 pixels each way",
+        ),
+        (
+            r#"{"type":"stage","width":1920,"height":32769}"#,
+            "a stage is at most 32768 pixels each way",
+        ),
+    ];
+    for (report, refusal) in refusals {
+        let shell = shell(false).await;
+        let addr = shell.local_addr();
+        let mut television = Page::connect(addr).await;
+        television
+            .send(r#"{"type":"stage","width":1920,"height":1080}"#)
+            .await;
+        stage_becomes(&shell, TELEVISION).await;
 
-    let (_, _, css) = get(addr, "/shell.css").await;
-    assert!(
-        css.contains(r#":root[data-text-line="true"] #stage {"#),
-        "{css}"
-    );
-    assert!(
-        !css.contains(":has("),
-        "an engine without :has() would silently lay the stage under the input"
-    );
-    let (_, _, text_line) = get(addr, "/text-line.js").await;
-    assert!(
-        text_line.contains("document.documentElement.dataset.textLine = String(enabled);"),
-        "{text_line}"
-    );
+        let mut other = Page::connect(addr).await;
+        other.send(report).await;
+
+        assert_eq!(
+            other.closed().await,
+            (CloseCode::Policy, refusal.to_owned()),
+            "{report}"
+        );
+        assert_eq!(shell.handle.stage_size(), Some(TELEVISION), "{report}");
+    }
+
+    // The longest side that is believed is believed.
+    let shell = shell(false).await;
+    let mut wall = Page::connect(shell.local_addr()).await;
+    wall.send(r#"{"type":"stage","width":32768,"height":32768}"#)
+        .await;
+    let largest = StageSize {
+        width: 32768,
+        height: 32768,
+    };
+    stage_becomes(&shell, largest).await;
+}
+
+/// Where the stage ends when the input is on the page is for a browser to say, and the browser
+/// checks do. What they cannot see, running in an engine that has it, is a rule that leans on
+/// `:has()`: an engine without it would drop the rule and lay the stage under the input.
+#[tokio::test]
+async fn the_stylesheet_does_not_lean_on_has() {
+    let shell = shell(true).await;
+
+    let (_, _, css) = get(shell.local_addr(), "/shell.css").await;
+
+    assert!(css.contains("#stage"), "{css}");
+    assert!(!css.contains(":has("), "{css}");
 }
 
 #[tokio::test]

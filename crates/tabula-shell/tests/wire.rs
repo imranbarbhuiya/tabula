@@ -212,10 +212,9 @@ fn a_standing_message_round_trips_through_its_pinned_json_form() {
 #[test]
 fn the_end_of_text_mode_round_trips_through_its_pinned_json_form() {
     assert_pinned(
-        &ServerMessage::TextMode { on: false },
+        &ServerMessage::TextModeEnded {},
         r#"{
-  "type": "text_mode",
-  "on": false
+  "type": "text_mode_ended"
 }"#,
     );
 }
@@ -320,9 +319,15 @@ fn messages_reject_unknown_tags_and_fields() {
         error_of::<ServerMessage<'_>>(json!({"type": "standing", "text": null, "level": "error"}))
             .contains("unknown field")
     );
+    // The message says that text mode ended and nothing else: it cannot be made to say that
+    // text mode is on.
     assert!(
-        error_of::<ServerMessage<'_>>(json!({"type": "text_mode", "on": "no"}))
-            .contains("invalid type")
+        error_of::<ServerMessage<'_>>(json!({"type": "text_mode_ended", "on": true}))
+            .contains("unknown field")
+    );
+    assert!(
+        error_of::<ServerMessage<'_>>(json!({"type": "text_mode", "on": false}))
+            .contains("unknown variant")
     );
     assert!(
         error_of::<ClientMessage>(json!({"type": "stage", "width": 1280}))

@@ -71,11 +71,11 @@ pub enum ServerMessage<'a> {
         #[serde(deserialize_with = "Option::deserialize")]
         text: Option<String>,
     },
-    /// Whether the page should offer the single-line input from now on, sent when that changes
-    /// after `hello`. A page that connects later is told in its `hello`.
-    TextMode {
-        on: bool,
-    },
+    /// Text mode has ended, so the page takes its single-line input away. Sent when that
+    /// happens after `hello`, and it does not start again. A page that connects later is told
+    /// in its `hello`.
+    // A unit variant would take stray fields in spite of `deny_unknown_fields`.
+    TextModeEnded {},
 }
 
 /// What a page sends to the server.
@@ -85,6 +85,7 @@ pub enum ClientMessage {
     /// A line typed into the input. Refused when text mode is off.
     Text { line: String },
     /// The size of the page's stage. A page sends it when it has been greeted and whenever the
-    /// size changes. One that is not at least a pixel each way is refused.
+    /// size changes. One that is not at least a pixel each way is refused, and so is one with
+    /// a side longer than any screen has.
     Stage(StageSize),
 }

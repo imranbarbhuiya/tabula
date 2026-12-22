@@ -7,7 +7,7 @@
  *   | {type: "ops", revision: number, ops: Op[]}
  *   | ({type: "caption"} & Caption)
  *   | {type: "standing", text: string | null}
- *   | {type: "text_mode", on: boolean}} ServerMessage
+ *   | {type: "text_mode_ended"}} ServerMessage
  * @typedef {{type: "text", line: string} | {type: "stage", width: number, height: number}} ClientMessage
  * @typedef {"sent" | "offline" | "too_large"} Sent
  */

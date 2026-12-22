@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future;
+use std::mem;
 
 use serde_json::{Value, json};
 use tabula_live::{Event, Input, LiveError, Session};
@@ -32,8 +33,8 @@ const MAX_KEPT_CHANGE_CHARS: usize = 2 * MAX_BRIEF_CHARS;
 /// What joins a change to what was asked for before it.
 const AFTERWARDS: &str = "\n\nA change asked for afterwards: ";
 
-/// The change a writer is asked to make when an arrangement gave its surface a shape that the
-/// document was not laid out for. The shape itself is in what every writer is told of where
+/// The change a writer is asked to make when its surface has a shape that does not suit the
+/// one the document is laid out for. The shape itself is in what every writer is told of where
 /// its surface sits.
 const REFIT: &str = "The surface has been given a new shape, which is the one described above. \
     Lay the same content out again so that it fits that shape and reads well in it, and change \
@@ -106,13 +107,19 @@ impl fmt::Debug for Tell {
 /// that document on screen, or puts it back if the new one had started to arrive. One that
 /// was a surface's first becomes a short note saying that it could not be written.
 ///
-/// A writer is told the shape of the screen as a page last reported it to the shell, and a
-/// screen of 16:9 until one has.
+/// A writer is told the shape of the screen as the shell has it from the pages that are
+/// connected, and a screen of 16:9 until a page has reported one.
 ///
-/// A document is laid out for the shape its surface had when it was written. When an
-/// arrangement leaves a surface a fifth wider, narrower, taller or shorter than that, the
-/// runtime has the document written again to fit, with the same content, as an amendment that
-/// nobody asked for. A screen that changes size itself has nothing written again.
+/// A document is laid out for the shape its surface had when a writer was last told that shape,
+/// asked to lay the document out for it, and finished: its first writing, a replacement, or a
+/// fitting. A change that keeps the rest of a document keeps its layout as well, and so does a
+/// writing that fails or is called off. When an arrangement changes a surface's size, and the
+/// width or the height then differs from the one the document is laid out for by a fifth of the
+/// larger of the two or more, the runtime has the document written again to fit, with the same
+/// content, as an amendment that nobody asked for. A change the front model asks for while a
+/// document does not suit its surface carries that fitting with it. A fitting by itself that
+/// succeeds is not reported to the session, and one that fails is. A screen that changes size
+/// itself has nothing written again.
 ///
 /// Every patch is written against the scene's current revision and applied by the one task
 /// that runs [`Runtime::run`], so none is ever stale.
@@ -139,6 +146,11 @@ pub struct Runtime {
 #[derive(Debug)]
 struct Document {
     asked: Asked,
+    /// The shape the surface's whole document is laid out for: where the surface sat when a
+    /// writer that was told to lay the document out for its shape was started and went on to
+    /// finish. Only the end of such a writing changes it. It says nothing while no document of
+    /// the surface has been whole, and is not looked at then.
+    laid_out_for: Placement,
     state: State,
 }
 
@@ -154,17 +166,13 @@ struct Document {
 struct Asked {
     brief: String,
     changes: VecDeque<String>,
-    /// Where the surface sat when a writer was last asked for the document, which is the
-    /// shape the document is laid out for.
-    laid_out_for: Placement,
 }
 
 impl Asked {
-    fn new(brief: String, laid_out_for: Placement) -> Self {
+    fn new(brief: String) -> Self {
         Self {
             brief,
             changes: VecDeque::new(),
-            laid_out_for,
         }
     }
 
@@ -208,42 +216,12 @@ struct Job {
     /// The changes this job makes to the complete document that was on screen when it
     /// started. `None` when it writes its document from a brief alone.
     changes: Option<Changes>,
+    /// The shape the document is laid out for once this job has finished it. That is where
+    /// the surface sat when the job started, if its writer lays the document out: one that
+    /// writes from a brief alone, or that fits. A job that only makes changes keeps the layout
+    /// of the document it changes, and this is the shape that one is laid out for.
+    laid_out_for: Placement,
     fallback: Fallback,
-}
-
-/// What a surface's document is revised to.
-enum Revision {
-    /// The document it is, with one change made to it.
-    Amend(Change),
-    /// A new document, written from this brief alone.
-    Replace(String),
-}
-
-/// A change to a surface's document that keeps the rest of it.
-enum Change {
-    /// One the front model asked for, in its words.
-    Asked(String),
-    /// The same content laid out for the shape the surface has now, which the runtime asks for
-    /// by itself after an arrangement, in the words of [`REFIT`].
-    ///
-    /// It goes the way of any amendment: the complete document stays on screen until the new
-    /// one starts to arrive, it joins the changes that are still waiting to be made, and a
-    /// document that has never been whole starts over from what was asked for, where its
-    /// writer is told the new shape like any other. Unlike a change that was asked for it is
-    /// not kept in [`Asked`], since whoever writes the document from there is told the shape
-    /// it has then, and it does not count towards [`MAX_KEPT_CHANGE_CHARS`], which no fixed
-    /// sentence can outgrow. So it is never refused for what else is waiting.
-    Refit,
-}
-
-impl Change {
-    /// The change in the words a writer is given.
-    fn into_words(self) -> String {
-        match self {
-            Self::Asked(words) => words,
-            Self::Refit => REFIT.to_owned(),
-        }
-    }
 }
 
 /// What a job changes in the complete document it starts from.
@@ -251,8 +229,11 @@ impl Change {
 struct Changes {
     /// What the front model asked for, oldest first.
     asked: Vec<String>,
-    /// Whether the document is laid out again as well, for a shape its surface was given
-    /// since it was written.
+    /// Whether the document is laid out again as well, in the words of [`REFIT`], because it
+    /// is laid out for a shape that does not suit the one its surface has now. Nobody asks
+    /// for this: it follows from the two shapes whenever a job is started. So it is not kept
+    /// in [`Asked`], it does not count towards [`MAX_KEPT_CHANGE_CHARS`], and nothing is ever
+    /// refused for it.
     refit: bool,
 }
 
@@ -272,18 +253,18 @@ impl Changes {
     }
 }
 
-/// A revision that changes a surface's complete document and keeps the rest of it.
+/// A surface's complete document, as the start of a job that changes it and keeps the rest.
 struct Amendment {
     whole: String,
-    /// What to change: what a job that is called off was still to change, and then what is
-    /// asked for now.
+    /// What to change. As [`Runtime::whole`] gives it, this is what the front model asked for
+    /// and a job that is under way was still to change.
     changes: Changes,
     /// Whether that job had taken the complete document off the screen, where it goes back
     /// until the new one starts to arrive.
     put_back: bool,
 }
 
-/// What a surface goes back to when the writing of its new document fails.
+/// What a surface goes back to when the writing of its new document fails or is called off.
 #[derive(Debug, Default)]
 struct Fallback {
     /// The complete document that the new one took the place of on screen. `None` while that
@@ -463,25 +444,20 @@ impl Runtime {
                 .map_err(|error| error.to_string())?;
                 let job = Job {
                     begun: true,
-                    changes: None,
-                    fallback: Fallback::default(),
                     ..self.start_writing(&id, commission)
                 };
                 self.documents.insert(
                     id.clone(),
                     Document {
-                        asked: Asked::new(brief, placement),
+                        asked: Asked::new(brief),
+                        laid_out_for: placement,
                         state: State::Writing(job),
                     },
                 );
                 Ok(json!({ "status": "writing", "id": id, "screen": self.screen() }))
             }
             Command::Revise { id, mode, brief } => {
-                let revision = match mode {
-                    Mode::Amend => Revision::Amend(Change::Asked(brief)),
-                    Mode::Replace => Revision::Replace(brief),
-                };
-                self.revise(&id, revision)?;
+                self.revise(&id, mode, brief)?;
                 Ok(json!({ "status": "writing", "id": id, "screen": self.screen() }))
             }
             Command::Arrange { ops } => {
@@ -508,21 +484,11 @@ impl Runtime {
                         job.task.abort();
                     }
                 }
-                // The arrangement stands whatever becomes of the documents it reshaped.
-                let mut rewriting = Vec::new();
-                let mut not_rewritten = Vec::new();
-                for id in self.reshaped(&sizes) {
-                    match self.revise(&id, Revision::Amend(Change::Refit)) {
-                        Ok(()) => rewriting.push(id),
-                        Err(reason) => not_rewritten.push(json!({ "id": id, "reason": reason })),
-                    }
-                }
+                let mut rewriting = self.resized(&sizes);
+                rewriting.retain(|id| self.fit(id));
                 let mut result = json!({ "status": "done", "screen": self.screen() });
                 if !rewriting.is_empty() {
                     result["rewriting_to_fit"] = json!(rewriting);
-                }
-                if !not_rewritten.is_empty() {
-                    result["not_rewritten"] = json!(not_rewritten);
                 }
                 Ok(result)
             }
@@ -553,118 +519,194 @@ impl Runtime {
         }
     }
 
-    /// The surfaces an arrangement gave a size that their documents are not laid out for,
-    /// from back to front. `before` holds the size every surface had ahead of the arrangement:
-    /// only one whose size it changed is looked at, so a move never has anything written, and
-    /// neither does an arrangement of other surfaces.
-    ///
-    /// A surface that shows the note of a failed document is none of them. Nothing of its
-    /// document exists to be fitted, the note sits well at any size, and writing it from its
-    /// brief would be trying again, which is the front model's to decide.
-    fn reshaped(&self, before: &HashMap<SurfaceId, Size>) -> Vec<SurfaceId> {
-        let outgrown = |surface: &&Surface| {
+    /// The surfaces whose size an arrangement changed, from back to front. `before` holds the
+    /// size every surface had ahead of it. A surface that was only moved is none of them, and
+    /// neither is one that the arrangement left alone.
+    fn resized(&self, before: &HashMap<SurfaceId, Size>) -> Vec<SurfaceId> {
+        let resized = |surface: &&Surface| {
             let now = Size::of(&surface.placement);
-            let resized = before.get(&surface.id).is_some_and(|before| *before != now);
-            let laid_out_for = match self.documents.get(&surface.id) {
-                Some(Document {
-                    state: State::Failed,
-                    ..
-                })
-                | None => return false,
-                Some(document) => Size::of(&document.asked.laid_out_for),
-            };
-            resized && !laid_out_for.suits(now)
+            before.get(&surface.id).is_some_and(|before| *before != now)
         };
-        let surfaces = self.scene.surfaces().iter().filter(outgrown);
+        let surfaces = self.scene.surfaces().iter().filter(resized);
         surfaces.map(|surface| surface.id.clone()).collect()
     }
 
-    fn revise(&mut self, id: &SurfaceId, revision: Revision) -> Result<(), String> {
-        let (surface, html) = self.shown(id)?;
-        let title = surface.title.clone();
-        let placement = surface.placement;
-
-        let document = self.documents.get(id);
-        let state = document.map(|document| &document.state);
-        // An amendment is made to the surface's complete document, along with the changes that
-        // a job called off now was still to make to it. That document is on screen, or an
-        // amendment that had begun to arrive took it off, and then it goes back there.
-        let whole = match (&revision, state) {
-            (Revision::Replace(_), _) | (Revision::Amend(_), Some(State::Failed)) => None,
-            (Revision::Amend(change), Some(State::Complete) | None) => {
-                Some((change, html, None, false))
-            }
-            (Revision::Amend(change), Some(State::Writing(job))) => match job {
-                Job {
-                    begun: false,
-                    changes: Some(waiting),
-                    ..
-                } => Some((change, html, Some(waiting), false)),
-                Job {
-                    begun: true,
-                    changes: Some(begun),
-                    fallback:
-                        Fallback {
-                            html: Some(put_aside),
-                            ..
-                        },
-                    ..
-                } => Some((change, put_aside.as_str(), Some(begun), true)),
-                // It writes from a brief alone, so there is nothing whole that it changes.
-                _ => None,
-            },
+    /// Sees to the document of a surface whose size an arrangement changed. Returns whether a
+    /// writer was started that lays the document out for the shape the surface has now.
+    ///
+    /// What counts is the shape the surface is left with a document for: the one its complete
+    /// document is laid out for, or the one the job under way will have laid its document out
+    /// for. While that suits the surface, nothing happens. Otherwise:
+    ///
+    /// - A complete document is fitted, as an amendment that changes nothing else.
+    /// - A job that writes from a brief alone starts over from that brief, where its writer
+    ///   is told the new shape like any other.
+    /// - A job that changes a complete document starts over from that document, with what
+    ///   the front model asked for and, if the document does not suit the surface, a fitting.
+    ///   When the document suits the surface again and nothing was asked for, the job has
+    ///   nothing left to do: it is called off and the document stands, without a word to
+    ///   anyone.
+    ///
+    /// A surface that shows the note of a failed document is left alone. Nothing of its
+    /// document exists to be fitted, the note sits well at any size, and writing it from its
+    /// brief would be trying again, which is the front model's to decide.
+    fn fit(&mut self, id: &SurfaceId) -> bool {
+        let (Some(surface), Some(document)) = (self.scene.surface(id), self.documents.get(id))
+        else {
+            return false;
         };
-        let amendment = match whole {
-            Some((change, whole, earlier, put_back)) => {
-                let mut changes = earlier.cloned().unwrap_or_default();
-                match change {
-                    Change::Asked(brief) => {
-                        changes.asked.push(brief.clone());
-                        let length = chars_of(&changes.asked);
-                        if length > MAX_KEPT_CHANGE_CHARS {
-                            return Err(format!(
-                                "brief: with this one, the changes waiting to be made to \
-                                 surface `{id}` come to {length} characters, and the most is \
-                                 {MAX_KEPT_CHANGE_CHARS}. Nothing was changed. Wait for the \
-                                 notice that its document is finished and ask for this change \
-                                 then, or use mode \"replace\" with a brief that says everything \
-                                 the document should show."
-                            ));
-                        }
-                    }
-                    Change::Refit => changes.refit = true,
-                }
-                Some(Amendment {
-                    whole: whole.to_owned(),
-                    changes,
-                    put_back,
-                })
-            }
-            None => None,
+        let now = Size::of(&surface.placement);
+        let whole_suits = Size::of(&document.laid_out_for).suits(now);
+        let settled = match &document.state {
+            State::Failed => true,
+            State::Complete => whole_suits,
+            State::Writing(job) => Size::of(&job.laid_out_for).suits(now),
         };
-        // Without a complete document, an amendment is written from everything that was asked
-        // for so far, and none of that may go missing.
-        if let (Revision::Amend(Change::Asked(brief)), None, Some(document)) =
-            (&revision, &amendment, document)
-        {
-            let length = document.asked.chars_of_changes() + brief.chars().count();
-            if length > MAX_KEPT_CHANGE_CHARS {
-                return Err(format!(
-                    "brief: surface `{id}` has no finished document to make a change to, so it \
-                     would be written again from its brief and every change asked for since. \
-                     With this one those changes come to {length} characters, and the most is \
-                     {MAX_KEPT_CHANGE_CHARS}. Nothing was changed. Use mode \"replace\" with a \
-                     brief that says everything the document should show."
-                ));
+        if settled {
+            return false;
+        }
+        let asked = document.asked.clone();
+        match self.whole(id) {
+            Some(amendment) if whole_suits && amendment.changes.asked.is_empty() => {
+                self.call_off(id);
+                false
+            }
+            Some(mut amendment) => {
+                amendment.changes.refit = !whole_suits;
+                self.write(id, asked, Some(amendment));
+                !whole_suits
+            }
+            None => {
+                self.write(id, asked, None);
+                true
             }
         }
+    }
+
+    /// The complete document of a surface, for a change to be made to, along with the changes
+    /// that a job under way was still to make to it at the front model's asking. That document
+    /// is on screen, or the job took it off when its own began to arrive.
+    ///
+    /// `None` when there is no such document to change: nothing written for the surface has
+    /// been whole, or a job is writing it a new one from a brief alone.
+    fn whole(&self, id: &SurfaceId) -> Option<Amendment> {
+        let (_, on_screen) = self.shown(id).ok()?;
+        let (whole, waiting, put_back) = match &self.documents.get(id)?.state {
+            State::Complete => (on_screen, None, false),
+            State::Writing(Job {
+                begun: false,
+                changes: Some(waiting),
+                ..
+            }) => (on_screen, Some(waiting), false),
+            State::Writing(Job {
+                begun: true,
+                changes: Some(begun),
+                fallback:
+                    Fallback {
+                        html: Some(put_aside),
+                        ..
+                    },
+                ..
+            }) => (put_aside.as_str(), Some(begun), true),
+            State::Failed | State::Writing(_) => return None,
+        };
+        Some(Amendment {
+            whole: whole.to_owned(),
+            changes: Changes {
+                asked: waiting
+                    .map(|waiting| waiting.asked.clone())
+                    .unwrap_or_default(),
+                refit: false,
+            },
+            put_back,
+        })
+    }
+
+    /// Has a surface's document written again as the front model asked, or says why not, and
+    /// then nothing has changed.
+    ///
+    /// An amendment is made to the surface's complete document, along with what a job called
+    /// off now was still to change in it, and with a fitting if that document is laid out for
+    /// a shape that does not suit the surface. Without a complete document, the amendment
+    /// joins what was asked for so far and the document is written from all of it.
+    fn revise(&mut self, id: &SurfaceId, mode: Mode, brief: String) -> Result<(), String> {
+        let (surface, _) = self.shown(id)?;
+        let now = Size::of(&surface.placement);
+        let Some(document) = self.documents.get(id) else {
+            return Err(self.unknown(id));
+        };
+        if mode == Mode::Replace {
+            self.write(id, Asked::new(brief), None);
+            return Ok(());
+        }
+
+        let refit = !Size::of(&document.laid_out_for).suits(now);
+        let mut asked = document.asked.clone();
+        let amendment = self.whole(id).map(|mut amendment| {
+            amendment.changes.asked.push(brief.clone());
+            amendment.changes.refit = refit;
+            amendment
+        });
+        match &amendment {
+            Some(amendment) => {
+                let length = chars_of(&amendment.changes.asked);
+                if length > MAX_KEPT_CHANGE_CHARS {
+                    return Err(format!(
+                        "brief: with this one, the changes waiting to be made to surface `{id}` \
+                         come to {length} characters, and the most is {MAX_KEPT_CHANGE_CHARS}. \
+                         Nothing was changed. Wait for the notice that its document is finished \
+                         and ask for this change then, or use mode \"replace\" with a brief that \
+                         says everything the document should show."
+                    ));
+                }
+            }
+            // The document is written from everything that was asked for so far, and none of
+            // that may go missing.
+            None => {
+                let length = asked.chars_of_changes() + brief.chars().count();
+                if length > MAX_KEPT_CHANGE_CHARS {
+                    return Err(format!(
+                        "brief: surface `{id}` has no finished document to make a change to, so \
+                         it would be written again from its brief and every change asked for \
+                         since. With this one those changes come to {length} characters, and \
+                         the most is {MAX_KEPT_CHANGE_CHARS}. Nothing was changed. Use mode \
+                         \"replace\" with a brief that says everything the document should show."
+                    ));
+                }
+            }
+        }
+        asked.amend(brief);
+        self.write(id, asked, amendment);
+        Ok(())
+    }
+
+    /// Starts a writer on the document of a surface that is on screen, in place of the job
+    /// that was writing it, if there was one. Nothing can refuse this.
+    ///
+    /// With an `amendment`, the writer changes the surface's complete document. Without one,
+    /// it writes a new document from `asked` alone. Either way `asked` is what the document
+    /// is then asked to be.
+    fn write(&mut self, id: &SurfaceId, asked: Asked, amendment: Option<Amendment>) {
+        let Some(surface) = self.scene.surface(id) else {
+            return;
+        };
+        let title = surface.title.clone();
+        let placement = surface.placement;
+        let Some(Document {
+            asked: earlier,
+            laid_out_for,
+            state,
+        }) = self.documents.remove(id)
+        else {
+            return;
+        };
 
         // A complete document stays on screen until the new one starts to arrive. A failure
         // note or a half-written document is cleared now, for the new one to fill.
-        let stays = match state {
-            Some(State::Complete) | None => true,
-            Some(State::Writing(job)) => !job.begun,
-            Some(State::Failed) => false,
+        let stays = match &state {
+            State::Complete => true,
+            State::Writing(job) => !job.begun,
+            State::Failed => false,
         };
         let put_back = amendment
             .as_ref()
@@ -678,21 +720,17 @@ impl Runtime {
             _ => Some(unfinished("")),
         };
         if let Some(content) = shown {
-            self.apply(vec![Op::SetContent {
+            // The surface is on screen, which is all a scene asks of this.
+            let _ = self.apply(vec![Op::SetContent {
                 id: id.clone(),
                 content,
-            }])
-            .map_err(|error| error.to_string())?;
+            }]);
         }
 
-        let (earlier, state) = match self.documents.remove(id) {
-            Some(document) => (Some(document.asked), document.state),
-            None => (None, State::Complete),
-        };
         let fallback = match state {
             State::Complete => Fallback {
                 html: None,
-                asked: earlier.clone(),
+                asked: Some(earlier),
             },
             State::Failed => Fallback::default(),
             State::Writing(job) => {
@@ -704,24 +742,12 @@ impl Runtime {
                 }
             }
         };
-        let asked = match (revision, earlier) {
-            (Revision::Amend(Change::Asked(change)), Some(mut asked)) => {
-                asked.amend(change);
-                asked
-            }
-            (Revision::Amend(Change::Refit), Some(asked)) => asked,
-            (Revision::Amend(change), None) => Asked::new(change.into_words(), placement),
-            (Revision::Replace(brief), _) => Asked::new(brief, placement),
-        };
-        let asked = Asked {
-            laid_out_for: placement,
-            ..asked
-        };
 
         let (current, changes) = match amendment {
             Some(amendment) => (Some(amendment.whole), Some(amendment.changes)),
             None => (None, None),
         };
+        let lays_out = changes.as_ref().is_none_or(|changes| changes.refit);
         let commission = Commission {
             title,
             placement,
@@ -737,6 +763,7 @@ impl Runtime {
         let job = Job {
             begun: !(stays || put_back),
             changes,
+            laid_out_for: if lays_out { placement } else { laid_out_for },
             fallback,
             ..self.start_writing(id, commission)
         };
@@ -744,17 +771,18 @@ impl Runtime {
             id.clone(),
             Document {
                 asked,
+                laid_out_for,
                 state: State::Writing(job),
             },
         );
-        Ok(())
     }
 
-    /// Starts a writer on a surface's document. The job it gives is one that has put nothing
-    /// on screen and has nothing to go back to.
+    /// Starts a writer on a surface's document. The job it gives is one that writes from a
+    /// brief alone, has put nothing on screen and has nothing to go back to.
     fn start_writing(&mut self, id: &SurfaceId, commission: Commission) -> Job {
         let serial = self.next_serial;
         self.next_serial += 1;
+        let laid_out_for = commission.placement;
         let task = self.writing.spawn(self.writer.clone().write(
             commission,
             id.clone(),
@@ -766,6 +794,7 @@ impl Runtime {
             task,
             begun: false,
             changes: None,
+            laid_out_for,
             fallback: Fallback::default(),
         }
     }
@@ -849,6 +878,7 @@ impl Runtime {
         };
         job.task.abort();
 
+        let refit = job.changes.as_ref().is_some_and(|changes| changes.refit);
         let only_refit = job.changes.as_ref().is_some_and(Changes::only_refit);
         let cut_off = matches!(outcome, Outcome::CutOff);
         let failure = match outcome {
@@ -856,6 +886,12 @@ impl Runtime {
             Outcome::Finished | Outcome::CutOff if !job.begun => Some((
                 Failure::Empty,
                 "the writer ended without a piece of the document".to_owned(),
+            )),
+            // A fitting that stops short would put part of a document in the place of the
+            // whole one, and no brief was involved that could ask for less.
+            Outcome::CutOff if only_refit => Some((
+                Failure::CutOff,
+                "the writer ran into its output limit while fitting the document".to_owned(),
             )),
             Outcome::Finished | Outcome::CutOff => self
                 .apply(vec![Op::FinishHtml {
@@ -865,19 +901,25 @@ impl Runtime {
                 .map(|error| (Failure::Other, error.to_string())),
         };
         let notice = match failure {
-            None if cut_off => format!(
-                "The document for surface `{surface}` ran into the length limit and was cut \
-                 off. What was written is on screen, but its end is missing. If that matters, \
-                 revise it with a brief that asks for less."
-            ),
-            // Nobody asked for a refit and nothing in its document is new, so the front model
-            // is told in a way that gives it nothing to announce.
-            None if only_refit => format!(
-                "The document for surface `{surface}` has been written again to fit the \
-                 surface's new shape and is on screen. Its content is the same and the person \
-                 did not ask for this, so it needs no words from you."
-            ),
-            None => format!("The document for surface `{surface}` is finished and on screen."),
+            None => {
+                if let Some(document) = self.documents.get_mut(surface) {
+                    document.laid_out_for = job.laid_out_for;
+                }
+                if cut_off {
+                    format!(
+                        "The document for surface `{surface}` ran into the length limit and was \
+                         cut off. What was written is on screen, but its end is missing. If \
+                         that matters, revise it with a brief that asks for less."
+                    )
+                } else if only_refit {
+                    // Nobody asked for a fitting and nothing in its document is new, so it
+                    // is not worth a turn of the front model's. Whatever that is told of the
+                    // screen from now on shows the document as complete.
+                    return;
+                } else {
+                    format!("The document for surface `{surface}` is finished and on screen.")
+                }
+            }
             Some((failure, raw)) => {
                 // The front model is told the kind of failure in a fixed phrase, which it may
                 // say aloud. What the provider said is for whoever runs the system.
@@ -886,8 +928,9 @@ impl Runtime {
                     detail: raw,
                 });
                 let reason = failure.phrase();
-                match (self.settle_failed(surface, job), only_refit) {
-                    (true, true) => format!(
+                let restored = self.take_back(surface, job);
+                match (restored, refit, only_refit) {
+                    (true, _, true) => format!(
                         "Fitting the document for surface `{surface}` to the surface's new \
                          shape failed: {reason}. The surface still shows the document it had \
                          before, laid out for the old shape, so it may not sit well in the new \
@@ -897,13 +940,22 @@ impl Runtime {
                          content laid out to fit.",
                         tools::REVISE_SURFACE
                     ),
-                    (true, false) => format!(
+                    (true, true, false) => format!(
+                        "Revising surface `{surface}` failed: {reason}. The surface still shows \
+                         the document it had before. That document was also to be laid out \
+                         again for the surface's new shape, and this failed with the change, so \
+                         it may not sit well there. Tell the person that the change did not \
+                         happen and that the document may not fit its place well yet. You can \
+                         try again with {}, which lays the document out to fit as well.",
+                        tools::REVISE_SURFACE
+                    ),
+                    (true, false, _) => format!(
                         "Revising surface `{surface}` failed: {reason}. The surface still shows \
                          the document it had before. Tell the person that the change did not \
                          happen. You can try again with {}.",
                         tools::REVISE_SURFACE
                     ),
-                    (false, _) => format!(
+                    (false, ..) => format!(
                         "Writing the document for surface `{surface}` failed: {reason}. The \
                          surface now shows only a short note saying that it could not be \
                          written. Tell the person that it did not work. You can try again with \
@@ -917,22 +969,32 @@ impl Runtime {
         self.waiting.push_back(Input::Notice(notice));
     }
 
+    /// Calls off the job that is writing a surface's document and leaves the surface with the
+    /// complete document it had, as if the job had never been started. No one is told.
+    fn call_off(&mut self, surface: &SurfaceId) {
+        if let Some(job) = self.take_job(surface) {
+            job.task.abort();
+            self.take_back(surface, job);
+        }
+    }
+
     /// Takes the job of a document that is being written, which leaves the document complete.
     /// A document in any other state is left as it is.
     fn take_job(&mut self, surface: &SurfaceId) -> Option<Job> {
-        let Document { asked, state } = self.documents.remove(surface)?;
-        let (state, job) = match state {
-            State::Writing(job) => (State::Complete, Some(job)),
-            settled => (settled, None),
-        };
-        self.documents
-            .insert(surface.clone(), Document { asked, state });
-        job
+        let document = self.documents.get_mut(surface)?;
+        match mem::replace(&mut document.state, State::Complete) {
+            State::Writing(job) => Some(job),
+            settled => {
+                document.state = settled;
+                None
+            }
+        }
     }
 
-    /// Takes a failed job's unfinished document off the screen. Returns whether the surface
-    /// shows the complete document it had before, rather than the failure note.
-    fn settle_failed(&mut self, surface: &SurfaceId, job: Job) -> bool {
+    /// Takes the unfinished document of a job that failed or was called off from the screen,
+    /// and with it what the job was asked for. Returns whether the surface shows the complete
+    /// document it had before, rather than the failure note.
+    fn take_back(&mut self, surface: &SurfaceId, job: Job) -> bool {
         let Fallback { html, asked } = job.fallback;
         let restored = !job.begun || html.is_some();
         if job.begun {
@@ -967,7 +1029,7 @@ impl Runtime {
             .collect();
         for surface in unfinished {
             if let Some(job) = self.take_job(&surface) {
-                self.settle_failed(&surface, job);
+                self.take_back(&surface, job);
             }
         }
     }
@@ -1118,6 +1180,27 @@ mod tests {
     }
 
     #[test]
+    fn the_front_model_is_told_the_shares_at_which_a_document_stops_suiting_its_surface() {
+        let arrange = tools::tools()
+            .into_iter()
+            .find(|tool| tool.name == tools::ARRANGE)
+            .unwrap();
+        assert!(
+            arrange
+                .description
+                .contains("at 80% or less, or at 125% or more, of the width or height"),
+            "{}",
+            arrange.description
+        );
+
+        // Four fifths of a length, and five fourths of it, are where it stops. A fifth wider
+        // than half the screen is neither.
+        assert!(!sized(1.0, 1.0).suits(sized(0.8, 1.0)) && sized(1.0, 1.0).suits(sized(0.81, 1.0)));
+        assert!(!sized(0.4, 1.0).suits(sized(0.5, 1.0)) && sized(0.4, 1.0).suits(sized(0.49, 1.0)));
+        assert!(sized(0.5, 1.0).suits(sized(0.6, 1.0)));
+    }
+
+    #[test]
     fn a_refit_is_told_once_and_after_what_was_asked_for() {
         let mut changes = Changes {
             asked: vec!["Make the heading green.".to_owned()],
@@ -1137,10 +1220,7 @@ mod tests {
 
     #[test]
     fn what_was_asked_for_is_the_brief_and_then_every_change_in_order() {
-        let mut asked = Asked::new(
-            "Five steps for a pot of tea.".to_owned(),
-            Placement::Fullscreen,
-        );
+        let mut asked = Asked::new("Five steps for a pot of tea.".to_owned());
         asked.amend("Make the heading green.".to_owned());
         asked.amend("Add a sixth step.".to_owned());
 
@@ -1154,10 +1234,7 @@ mod tests {
 
     #[test]
     fn the_oldest_changes_are_forgotten_once_they_outgrow_what_is_kept() {
-        let mut asked = Asked::new(
-            "Five steps for a pot of tea.".to_owned(),
-            Placement::Fullscreen,
-        );
+        let mut asked = Asked::new("Five steps for a pot of tea.".to_owned());
         for number in 0..100 {
             asked.amend(format!(
                 "Change {number}: {}",

@@ -39,8 +39,8 @@ struct State {
     backlog_bytes: usize,
     /// The last `standing` message, once there has been one.
     standing: Option<Utf8Bytes>,
-    /// The last `text_mode` message, once there has been one.
-    text_mode: Option<Utf8Bytes>,
+    /// The `text_mode_ended` message, once text mode has ended.
+    text_mode_ended: Option<Utf8Bytes>,
 }
 
 /// Everything a page needs to reach the current scene and what stands beside it, then stay
@@ -65,7 +65,7 @@ impl Feed {
                 backlog: Vec::new(),
                 backlog_bytes: 0,
                 standing: None,
-                text_mode: None,
+                text_mode_ended: None,
             }),
             live: broadcast::Sender::new(LIVE_CAPACITY),
         }
@@ -110,12 +110,12 @@ impl Feed {
         self.broadcast(frame);
     }
 
-    /// Tells every page whether to offer the input from now on. A page that connects later
-    /// is told in its greeting, and one that is started again from a scene is told here.
-    pub(crate) fn text_mode(&self, on: bool) {
-        let frame = encode(&ServerMessage::TextMode { on });
+    /// Tells every page that text mode has ended. A page that connects later is told in its
+    /// greeting, and one that is started again from a scene is told here.
+    pub(crate) fn text_mode_ended(&self) {
+        let frame = encode(&ServerMessage::TextModeEnded {});
         let mut state = self.lock();
-        state.text_mode = Some(frame.clone());
+        state.text_mode_ended = Some(frame.clone());
         self.broadcast(frame);
     }
 
@@ -128,7 +128,7 @@ impl Feed {
         catch_up.extend(state.backlog.iter().cloned());
         // A page that fell behind may have missed either of these, so it is sent them again.
         catch_up.extend(state.standing.clone());
-        catch_up.extend(state.text_mode.clone());
+        catch_up.extend(state.text_mode_ended.clone());
         Subscription {
             catch_up,
             live: self.live.subscribe(),

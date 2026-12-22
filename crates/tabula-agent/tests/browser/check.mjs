@@ -151,8 +151,13 @@ async function check(context, report, url, example, shot) {
     "the stage starts at the top-left corner, spans the viewport and ends above the text input",
     stagePlacement(blank),
   );
-  /** How many times as wide as it is tall a share of the stage is, as a writer is told it. */
-  const shape = (w, h) => ((w * blank.stage[0]) / (h * blank.stage[1])).toFixed(1);
+  /** A shape as a writer is told it: by how much longer its longer side is. */
+  const inWords = (aspect) =>
+    aspect < 1
+      ? `about ${(1 / aspect).toFixed(1)} times as tall as it is wide`
+      : `about ${aspect.toFixed(1)} times as wide as it is tall`;
+  /** The shape that a share of the stage has. */
+  const shape = (w, h) => inWords((w * blank.stage[0]) / (h * blank.stage[1]));
 
   // --- a typed line, answered and written ----------------------------------------------------
   await typeLine(page, "show me how to make tea");
@@ -290,12 +295,12 @@ async function check(context, report, url, example, shot) {
 
   await report.attempt(
     "each writer was told the shape its surface has on this page, not that of a 16:9 screen",
-    `the guide about ${shape(1, 1)} times as wide as it is tall and then about ${shape(0.6, 1)} times, the timer about ${shape(0.4, 1)} times`,
+    `the guide ${shape(1, 1)} and then ${shape(0.6, 1)}, the timer ${shape(0.4, 1)}`,
     async () => {
       const told = await until("all three writers to be asked", () =>
         example.placesTold().length >= 3 ? example.placesTold() : undefined,
       );
-      const says = (place, wanted) => place.includes(`about ${wanted} times as wide as it is tall`);
+      const says = (place, wanted) => place.includes(wanted);
       // The guide's second writer and the timer's are asked in the same turn.
       const afterwards = told.slice(1);
       return {
@@ -305,7 +310,7 @@ async function check(context, report, url, example, shot) {
           afterwards.some((place) => place.includes("60% of the screen's width") && says(place, shape(0.6, 1))) &&
           afterwards.some((place) => place.includes("40% of the screen's width") && says(place, shape(0.4, 1))) &&
           told.every((place) => !place.includes("16:9")) &&
-          shape(1, 1) !== (16 / 9).toFixed(1),
+          shape(1, 1) !== inWords(16 / 9),
         seen: told.join(" | "),
       };
     },

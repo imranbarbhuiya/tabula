@@ -25,9 +25,11 @@ const MAX_STEPS: usize = 32;
 /// written at once.
 pub(crate) const MAX_SURFACES: usize = 8;
 
-/// How much wider, narrower, taller or shorter than the shape its document was laid out for a
-/// surface has to be placed before the document is written again to fit, as a percent of the
-/// longer of the two lengths: a fifth.
+/// How far the width or the height of a surface has to be from the one its document is laid
+/// out for before the document is written again to fit, as a percent of the larger of the two
+/// lengths: a fifth. So a document stops suiting a surface that is four fifths as wide or as
+/// tall as the one it is laid out for, or less, and one that is five fourths as wide or as
+/// tall, or more. A surface made a fifth wider is not there yet.
 ///
 /// The number is a judgement. A document sized in viewport units, as a writer is told to size
 /// it, scales with its surface and has margins to give, so a nudge shows little, while half the
@@ -110,7 +112,7 @@ pub fn tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: REVISE_SURFACE.to_owned(),
-            description: "Have the document of a surface that is on screen written again, in the same place. With mode \"amend\" the writer starts from the document as it is and makes the change you describe, keeping the rest. With mode \"replace\" it writes a new document from your brief alone. This returns at once and is followed by a notice, like open_surface. The surface keeps showing its old document until the new one starts to arrive. If the surface is still being written, that writing is abandoned and starts over with your change taken into account.".to_owned(),
+            description: "Have the document of a surface that is on screen written again, in the same place. With mode \"amend\" the writer starts from the document as it is and makes the change you describe, keeping the rest. A document that does not suit the shape its surface has now is laid out to fit as well. With mode \"replace\" it writes a new document from your brief alone. This returns at once and is followed by a notice, like open_surface. The surface keeps showing its old document until the new one starts to arrive. If the surface is still being written, that writing is abandoned and starts over with your change taken into account.".to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -132,7 +134,11 @@ pub fn tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: ARRANGE.to_owned(),
-            description: format!("Move, resize, raise, retitle or close surfaces. Takes a list of steps that are carried out in order as one change to the screen: if any step is wrong, none of them happens, and the error says which step and why. Surfaces may overlap, and one that was opened or raised later lies on top. Closing a surface that is still being written also stops the writing. A document is laid out for the shape its surface had when it was written, so a surface whose width or height changes by {MIN_REFIT_PERCENT}% or more has its document written again to fit, with the same content. That happens by itself: the result lists those surfaces as rewriting_to_fit, each keeps showing its old document until the new one starts to arrive, and a notice follows when it is done. The person did not ask for that rewrite, so do not announce it, do not call revise_surface to make a surface fit, and say nothing when it finishes."),
+            description: format!(
+                "Move, resize, raise, retitle or close surfaces. Takes a list of steps that are carried out in order as one change to the screen: if any step is wrong, none of them happens, and the error says which step and why. Surfaces may overlap, and one that was opened or raised later lies on top. Closing a surface that is still being written also stops the writing. A document is laid out for the shape its surface had when it was written. When this call changes a surface's size and leaves it at {shrunk}% or less, or at {grown}% or more, of the width or height its document is laid out for, the document is written again to fit, with the same content. The comparison is with the shape the document is laid out for and not with the size before this call, so small changes add up over several calls. That happens by itself, and the result lists those surfaces as rewriting_to_fit. A complete document stays on screen until the new one starts to arrive, and a document that was still being written from a brief starts over from that brief for the new shape. The person did not ask for that rewrite, so do not announce it, and do not call revise_surface to make a surface fit. No notice follows when a document has only been written again to fit: every later result shows it as complete. A notice does follow if the fitting fails, and a document you asked for and are still waiting on brings its notice as before.",
+                shrunk = 100 - MIN_REFIT_PERCENT,
+                grown = 10_000 / (100 - MIN_REFIT_PERCENT),
+            ),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -744,7 +750,10 @@ mod tests {
             tool.description
         };
         assert!(described(OPEN_SURFACE).contains("at most 8 surfaces"));
-        assert!(described(ARRANGE).contains("width or height changes by 20% or more"));
+        assert!(
+            described(ARRANGE)
+                .contains("at 80% or less, or at 125% or more, of the width or height")
+        );
         assert_eq!(MIN_REFIT_PERCENT, 20);
         assert!(described(LOOK).contains("longer than 24000 characters"));
         assert!(FRONT_INSTRUCTIONS.contains("at most 8000 characters"));

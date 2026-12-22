@@ -14,8 +14,8 @@
 //!
 //! A page that connects receives `hello`, which says whether to offer the text input and how
 //! large a message the server reads, then a `scene`, then the `ops` applied since that scene
-//! was captured, then the last `standing` message and the last `text_mode` message if there
-//! have been any, then whatever happens next as it happens. `ops` carries the revision the
+//! was captured, then the last `standing` message if there has been one and `text_mode_ended`
+//! if text mode has ended, then whatever happens next as it happens. `ops` carries the revision the
 //! scene reaches once those ops are applied, which is always the previous revision plus one. A
 //! page that sees a later revision than that has missed a message: it closes the socket and
 //! connects again.
@@ -31,11 +31,13 @@
 //! A `caption` is shown for a while and fades. A `standing` message stays until the next one
 //! replaces it or takes it away, and is part of what a new page catches up on, so it is how a
 //! page is told what holds until further notice. Text mode ends when the receiver of
-//! [`Shell::lines`] is dropped or closed: connected pages are sent `text_mode` and take their
-//! input away, and a page that connects afterwards is greeted with text mode off.
+//! [`Shell::lines`] is dropped or closed: connected pages are sent `text_mode_ended` and take
+//! their input away, and a page that connects afterwards is greeted with text mode off.
 //!
 //! A page answers `hello` with `stage`, the size of the area it places surfaces in, and sends
-//! it again whenever that size changes.
+//! it again whenever that size changes. A size with a side of nothing, or with one longer than
+//! any screen has, ends the connection. With several pages connected, the stage is as large as
+//! the latest of their reports says, and a page that leaves takes its report with it.
 //!
 //! # Isolation
 //!

@@ -131,7 +131,7 @@ export async function scripted({ context, report, binary, shot }) {
       const said = "Nobody is listening.";
       s.tell({ type: "caption", speaker: "model", text: "This will fade.", is_final: true });
       s.tell({ type: "standing", text: said });
-      s.tell({ type: "text_mode", on: false });
+      s.tell({ type: "text_mode_ended" });
       await report.attempt(
         "when text mode ends the input goes, the stage takes the whole viewport, and the server is told its new size",
         "no input, the stage at the viewport's size, and a stage message of that size",

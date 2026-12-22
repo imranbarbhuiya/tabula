@@ -1,7 +1,7 @@
 //! What the tests of the provider and of the runtime share: canned stream items, a model whose
 //! responses a test writes while they are being read, and ways to wait without guessing times.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -127,15 +127,40 @@ pub struct Paced {
 struct State {
     requests: Vec<Request>,
     responses: VecDeque<mpsc::Receiver<Result<StreamItem, ModelError>>>,
+    /// Whether a request that no response was prepared for is given one all the same.
+    answers_every_request: bool,
+    /// The pens of the responses that were given so, by the number of their request.
+    unclaimed: HashMap<usize, Pen>,
 }
 
 impl Paced {
+    /// A model that also answers a request no response was prepared for. The pen of such a
+    /// response is had from [`Paced::pen_of`] once the request has been made.
+    ///
+    /// It is for a turn whose number of requests is up to the scheduler: a task that is started
+    /// and called off before whoever started it next waits makes its request only if it
+    /// happened to be run in between.
+    pub fn answering_every_request() -> Self {
+        let model = Self::default();
+        model.state().answers_every_request = true;
+        model
+    }
+
     /// Prepares the response to the next request that has none yet, and gives the pen that
     /// writes it.
     pub fn response(&self) -> Pen {
         let (items, response) = mpsc::channel(64);
         self.state().responses.push_back(response);
         Pen { items }
+    }
+
+    /// The pen that writes the response to the request with this number, counted from
+    /// nought, which no response had been prepared for.
+    pub fn pen_of(&self, request: usize) -> Pen {
+        self.state()
+            .unclaimed
+            .remove(&request)
+            .unwrap_or_else(|| panic!("request {request} has no pen left to take"))
     }
 
     pub fn requests(&self) -> Vec<Request> {
@@ -150,10 +175,16 @@ impl Paced {
 impl Model for Paced {
     fn stream(&self, request: Request) -> ModelFuture<'_> {
         let mut state = self.state();
+        let number = state.requests.len();
         state.requests.push(request);
-        let response = state
-            .responses
-            .pop_front()
+        let prepared = state.responses.pop_front().or_else(|| {
+            state.answers_every_request.then(|| {
+                let (items, response) = mpsc::channel(64);
+                state.unclaimed.insert(number, Pen { items });
+                response
+            })
+        });
+        let response = prepared
             .map(|items| ResponseStream { items })
             .ok_or(ModelError::ScriptExhausted);
         Box::pin(future::ready(response))

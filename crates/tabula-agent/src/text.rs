@@ -106,7 +106,8 @@ const NOTICE_FRAMING: &str = "A passage wrapped in <notice> tags is the system t
 /// refused to answer is forgotten with it, so that it does not stand in the way of every later
 /// request: each line and notice at the end of the conversation, back to the last reply that
 /// was kept. A message that holds the results of calls is where the forgetting stops, since
-/// the conversation needs those, and it is kept whole.
+/// the conversation needs those. The results are all that is kept of it: a line or a notice
+/// that shares the message with them was refused like the rest.
 ///
 /// Two limits keep a model from calling tools without end, and both count turns that ended in
 /// calls. At most eight may follow one another with no turn between them that ended in a
@@ -465,6 +466,15 @@ impl Conversation {
                     .pop_if(|last| last.role == Role::User && !holds_results(last))
                     .is_some()
                 {}
+                // What shares a message with results was refused as well. The adapter sends a
+                // message's results ahead of its other blocks, so this takes off only the end
+                // of what was sent.
+                if let Some(last) = self.history.last_mut()
+                    && last.role == Role::User
+                {
+                    last.content
+                        .retain(|block| matches!(block, Block::ToolResult { .. }));
+                }
                 self.tool_turns_in_a_row = 0;
                 self.told_to_stop = false;
                 self.say(REFUSED, false).await
