@@ -6,14 +6,16 @@
 //! ANTHROPIC_API_KEY=... cargo run -p tabula-agent -- --listen 127.0.0.1:4010
 //! ```
 //!
-//! Open the printed URL in a browser and type a request.
+//! Open the printed URL in a browser and type a request. Ctrl-C stops it. If the session with
+//! the front model fails for good, the page says so and keeps showing the last screen until
+//! then.
 
 mod cli;
 
 use std::error::Error;
 use std::process::ExitCode;
 
-use tabula_agent::{Runtime, TextProvider, Writer, session_config};
+use tabula_agent::{Runtime, TextProvider, Writer, serve, session_config};
 use tabula_live::Provider;
 use tabula_model::claude::{Effort, PromptCache};
 use tabula_model::{ClaudeModel, ModelError};
@@ -37,7 +39,7 @@ async fn main() -> ExitCode {
     };
 
     match run(options).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("tabula: {error}");
             let mut source = error.source();
@@ -50,7 +52,8 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(options: Options) -> Result<(), Box<dyn Error>> {
+/// Starts the system and runs it until it is stopped. An error is one of starting.
+async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
     let claude = ClaudeModel::from_env().map_err(|error| match error {
         ModelError::Config(reason) => format!(
             "{reason}. Tabula talks to Claude with the API key in ANTHROPIC_API_KEY, and reads \
@@ -81,10 +84,14 @@ async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         shell.url()
     );
 
-    let ended = tokio::select! {
-        ended = runtime.run() => ended.map_err(Box::<dyn Error>::from),
-        interrupted = tokio::signal::ctrl_c() => interrupted.map_err(Box::<dyn Error>::from),
+    let stop = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            eprintln!("tabula: cannot wait for Ctrl-C, so stopping now: {error}");
+        }
     };
-    shell.shutdown().await;
-    ended
+    // A session that failed was reported when it did.
+    Ok(match serve(runtime, shell, stop).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    })
 }

@@ -1,6 +1,7 @@
 //! The text-mode provider, played by scripted models.
 
 use serde_json::{Value, json};
+use std::time::Duration;
 use tabula_agent::TextProvider;
 use tabula_live::{
     AudioFrame, Event, Input, LiveError, PixelFormat, Provider, Session, SessionConfig, Speaker,
@@ -9,7 +10,8 @@ use tabula_live::{
 use tabula_model::{
     Block, Model, ModelError, ScriptedModel, ScriptedResponse, StopReason, StreamItem, ToolCall,
 };
-use tokio::time::timeout;
+
+use tokio::time::{Instant, timeout};
 
 use crate::support::{
     NO_DELAY, PATIENCE, Paced, assistant, bad_key, call, eventually, finish, overloaded, reasoning,
@@ -18,6 +20,12 @@ use crate::support::{
 
 const NOTICE_FRAMING: &str = "A passage wrapped in <notice> tags is the system telling you \
     something. The person did not say it and cannot see it.";
+
+const REFUSED: &str = "I can't help with that.";
+const RETRYING: &str = "One moment, I'm having trouble reaching the model I think with.";
+const TOO_MANY_TOOL_TURNS: &str = "This call was not carried out. You have called tools for too \
+    many turns in a row since the person last spoke. Stop calling tools now, and tell the \
+    person in a sentence where things stand.";
 
 fn config() -> SessionConfig {
     SessionConfig {
@@ -386,6 +394,8 @@ async fn a_retryable_failure_sends_the_same_request_again() {
     // The reply that broke off is stopped as interrupted, and starts over.
     expect(&mut session, [Event::SpeechStarted, fragment("Good eve")]).await;
     expect(&mut session, end_of_speech(true)).await;
+    // A second failure in a row is worth a word to the person.
+    expect(&mut session, spoken(&[RETRYING])).await;
     expect(&mut session, spoken(&["Good evening."])).await;
 
     let requests = model.requests();
@@ -441,6 +451,7 @@ async fn a_request_that_keeps_failing_is_given_up_after_its_retries() {
 
     say(&session, "hello").await;
     expect(&mut session, [heard("hello")]).await;
+    expect(&mut session, spoken(&[RETRYING])).await;
 
     let failure = timeout(PATIENCE, session.next_event()).await.unwrap();
     assert!(
@@ -450,12 +461,102 @@ async fn a_request_that_keeps_failing_is_given_up_after_its_retries() {
     assert_eq!(model.requests().len(), 3, "one request and two retries");
 }
 
+/// The next event of a session whose provider is waiting on a clock that the test has paused.
+/// Time then passes only while everything waits, so there is nothing to be patient about.
+async fn next_in_time(session: &mut Session) -> Event {
+    session
+        .next_event()
+        .await
+        .expect("the session should still be open")
+        .expect("the session should not have failed")
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_front_model_is_retried_for_about_a_minute_before_the_session_is_given_up() {
+    let busy = || ScriptedResponse::rejected(overloaded());
+    let mut script: Vec<ScriptedResponse> = (0..6).map(|_| busy()).collect();
+    script.push(vec![text("Here I am."), finish(StopReason::EndTurn)].into());
+    script.extend((0..7).map(|_| busy()));
+    let model = ScriptedModel::new(script);
+    // The provider as the binary makes it, with the retry policy it has by default.
+    let mut session = TextProvider::new(model.clone())
+        .connect(config())
+        .await
+        .unwrap();
+
+    let asked = Instant::now();
+    say(&session, "hello").await;
+    let mut events = vec![heard("hello")];
+    events.extend(spoken(&[RETRYING]));
+    events.extend(spoken(&["Here I am."]));
+    for event in events {
+        assert_eq!(next_in_time(&mut session).await, event);
+    }
+    let waited = asked.elapsed();
+    let backed_off = Duration::from_secs(1 + 2 + 4 + 8 + 16 + 30);
+    assert!(
+        backed_off <= waited && waited < backed_off + Duration::from_secs(1),
+        "six retries took {waited:?}"
+    );
+    assert_eq!(model.requests().len(), 7);
+
+    // One failure more than that ends the session.
+    say(&session, "and again").await;
+    let mut events = vec![heard("and again")];
+    events.extend(spoken(&[RETRYING]));
+    for event in events {
+        assert_eq!(next_in_time(&mut session).await, event);
+    }
+    let failure = session.next_event().await;
+    assert!(
+        matches!(failure, Some(Err(LiveError::Provider(_)))),
+        "got {failure:?}"
+    );
+    assert_eq!(model.requests().len(), 14);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_the_provider_asks_for_is_kept_up_to_the_longest_wait() {
+    let model = ScriptedModel::new([
+        ScriptedResponse::rejected(ModelError::Overloaded {
+            message: "busy".to_owned(),
+            retry_after: Some(Duration::from_secs(20)),
+        }),
+        vec![text("Hello."), finish(StopReason::EndTurn)].into(),
+        ScriptedResponse::rejected(ModelError::RateLimited {
+            message: "slow down".to_owned(),
+            retry_after: Some(Duration::from_secs(600)),
+        }),
+        vec![text("Yes."), finish(StopReason::EndTurn)].into(),
+    ]);
+    let mut session = TextProvider::new(model.clone())
+        .connect(config())
+        .await
+        .unwrap();
+
+    for (line, reply, wait) in [("hello", "Hello.", 20), ("still there?", "Yes.", 30)] {
+        let asked = Instant::now();
+        say(&session, line).await;
+        let mut events = vec![heard(line)];
+        events.extend(spoken(&[reply]));
+        for event in events {
+            assert_eq!(next_in_time(&mut session).await, event);
+        }
+        let waited = asked.elapsed();
+        let wait = Duration::from_secs(wait);
+        assert!(
+            wait <= waited && waited < wait + Duration::from_secs(1),
+            "{line:?} was answered after {waited:?}"
+        );
+    }
+}
+
 #[tokio::test]
-async fn a_refused_turn_is_discarded_and_said_so() {
+async fn a_refused_turn_is_forgotten_with_the_line_it_refused_and_said_so() {
     let model = ScriptedModel::new([
         vec![
             StreamItem::Opaque(reasoning("refused")),
-            text("I"),
+            text("Sure, first you take"),
             finish(StopReason::Refusal),
         ],
         vec![text("Of course."), finish(StopReason::EndTurn)],
@@ -464,20 +565,14 @@ async fn a_refused_turn_is_discarded_and_said_so() {
 
     say(&session, "do something you won't").await;
     expect(&mut session, [heard("do something you won't")]).await;
-    expect(&mut session, spoken(&["I"])).await;
+    // What was said of the reply is taken back, so that the sentence does not read on from it.
     expect(
         &mut session,
-        [
-            Event::SpeechStarted,
-            Event::Transcript {
-                speaker: Speaker::Model,
-                text: "I can't help with that.".to_owned(),
-                is_final: true,
-            },
-            Event::SpeechStopped { interrupted: false },
-        ],
+        [Event::SpeechStarted, fragment("Sure, first you take")],
     )
     .await;
+    expect(&mut session, end_of_speech(true)).await;
+    expect(&mut session, spoken(&[REFUSED])).await;
 
     say(&session, "then something else").await;
     expect(&mut session, [heard("then something else")]).await;
@@ -485,10 +580,185 @@ async fn a_refused_turn_is_discarded_and_said_so() {
 
     assert_eq!(
         model.requests()[1].messages,
+        [user(vec![said("then something else")])],
+        "a line that was refused once must not be sent with every later request"
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_right_after_calls_keeps_their_results() {
+    let model = ScriptedModel::new([
+        vec![lights("call_1", true), finish(StopReason::ToolUse)],
+        vec![finish(StopReason::Refusal)],
+        vec![text("They are on."), finish(StopReason::EndTurn)],
+    ]);
+    let mut session = connect(model.clone()).await;
+
+    say(&session, "lights").await;
+    expect(&mut session, [heard("lights")]).await;
+    assert!(matches!(next(&mut session).await, Event::ToolCall { .. }));
+    answer(&session, "call_1", json!("on")).await;
+    expect(&mut session, spoken(&[REFUSED])).await;
+
+    say(&session, "are they on?").await;
+    expect(&mut session, [heard("are they on?")]).await;
+    expect(&mut session, spoken(&["They are on."])).await;
+
+    assert_eq!(
+        model.requests()[2].messages,
         [
-            user(vec![said("do something you won't")]),
-            user(vec![said("then something else")]),
+            user(vec![said("lights")]),
+            assistant(vec![lights_block("call_1", true)]),
+            user(vec![result("call_1", "on", false)]),
+            user(vec![said("are they on?")]),
+        ],
+        "the call before the refusal still needs its result"
+    );
+}
+
+#[tokio::test]
+async fn a_line_typed_while_the_model_is_thinking_leaves_no_turn_that_ends_in_thought() {
+    let model = Paced::default();
+    let first = model.response();
+    let second = model.response();
+    let third = model.response();
+    let mut session = connect(model.clone()).await;
+
+    // Cut off when the turn holds nothing but thought: nothing of it is kept.
+    say(&session, "hello").await;
+    expect(&mut session, [heard("hello")]).await;
+    first.item(StreamItem::Opaque(reasoning("one"))).await;
+    settle().await;
+    say(&session, "wait").await;
+    expect(&mut session, [heard("wait")]).await;
+    first.dropped().await;
+
+    // Cut off when it has spoken and gone back to thinking: what it said is kept.
+    second.item(StreamItem::Opaque(reasoning("two"))).await;
+    second.write("Yes?").await;
+    expect(&mut session, [Event::SpeechStarted, fragment("Yes?")]).await;
+    second.item(StreamItem::Opaque(reasoning("three"))).await;
+    second.item(StreamItem::Opaque(reasoning("four"))).await;
+    settle().await;
+    say(&session, "never mind").await;
+    expect(&mut session, end_of_speech(true)).await;
+    expect(&mut session, [heard("never mind")]).await;
+    second.dropped().await;
+
+    third.write("All right.").await;
+    third.finish(StopReason::EndTurn).await;
+    expect(&mut session, spoken(&["All right."])).await;
+    assert_eq!(
+        model.requests()[2].messages,
+        [
+            user(vec![said("hello")]),
+            user(vec![said("wait")]),
+            assistant(vec![Block::Opaque(reasoning("two")), said("Yes?")]),
+            user(vec![said("never mind")]),
         ]
+    );
+}
+
+/// A turn that does nothing but switch the lights, as a model going round in circles makes.
+fn lights_turn(call_id: &str) -> Vec<StreamItem> {
+    vec![lights(call_id, true), finish(StopReason::ToolUse)]
+}
+
+/// Plays `turns` turns of calls in a row, each of which is carried out and answered.
+async fn carry_out_turns(session: &mut Session, turns: std::ops::RangeInclusive<usize>) {
+    for turn in turns {
+        let call_id = format!("call_{turn}");
+        assert_eq!(
+            next(session).await,
+            Event::ToolCall {
+                call_id: call_id.clone(),
+                name: "lights".to_owned(),
+                arguments: json!({ "on": true }),
+            }
+        );
+        answer(session, &call_id, json!("on")).await;
+    }
+}
+
+#[tokio::test]
+async fn a_model_that_keeps_calling_tools_is_told_to_stop_and_speak() {
+    let mut script: Vec<Vec<StreamItem>> = (1..=8)
+        .map(|turn| lights_turn(&format!("call_{turn}")))
+        .collect();
+    script.push(vec![
+        lights("call_9", true),
+        lights("call_10", false),
+        finish(StopReason::ToolUse),
+    ]);
+    script.push(vec![
+        text("I got carried away."),
+        finish(StopReason::EndTurn),
+    ]);
+    script.push(lights_turn("call_11"));
+    script.push(vec![text("On."), finish(StopReason::EndTurn)]);
+    let model = ScriptedModel::new(script);
+    let mut session = connect(model.clone()).await;
+
+    say(&session, "lights").await;
+    expect(&mut session, [heard("lights")]).await;
+    carry_out_turns(&mut session, 1..=8).await;
+
+    // The calls of the ninth turn are not passed on. The model is told why, and speaks.
+    expect(&mut session, spoken(&["I got carried away."])).await;
+    let requests = model.requests();
+    assert_eq!(requests.len(), 10);
+    assert_eq!(
+        requests[9].messages.last(),
+        Some(&user(vec![
+            result("call_9", TOO_MANY_TOOL_TURNS, true),
+            result("call_10", TOO_MANY_TOOL_TURNS, true),
+        ]))
+    );
+
+    // What the person says next starts the count again.
+    say(&session, "lights, please").await;
+    expect(&mut session, [heard("lights, please")]).await;
+    carry_out_turns(&mut session, 11..=11).await;
+    expect(&mut session, spoken(&["On."])).await;
+}
+
+#[tokio::test]
+async fn a_model_that_calls_tools_after_being_told_to_stop_is_not_asked_again() {
+    let mut script: Vec<Vec<StreamItem>> = (1..=10)
+        .map(|turn| lights_turn(&format!("call_{turn}")))
+        .collect();
+    script.push(vec![text("The guide is up."), finish(StopReason::EndTurn)]);
+    let model = ScriptedModel::new(script);
+    let mut session = connect(model.clone()).await;
+
+    say(&session, "lights").await;
+    expect(&mut session, [heard("lights")]).await;
+    carry_out_turns(&mut session, 1..=8).await;
+
+    eventually(
+        "the model to call tools once more after it was told",
+        || model.requests().len() == 10,
+    )
+    .await;
+    settle().await;
+    assert_eq!(
+        model.requests().len(),
+        10,
+        "a model that ignores the limit must not be asked in a loop"
+    );
+
+    // Something new to answer is still put to it, with what its last calls were told.
+    session
+        .send(Input::Notice("The guide is finished.".to_owned()))
+        .await
+        .unwrap();
+    expect(&mut session, spoken(&["The guide is up."])).await;
+    assert_eq!(
+        model.requests()[10].messages.last(),
+        Some(&user(vec![
+            result("call_10", TOO_MANY_TOOL_TURNS, true),
+            said("<notice>The guide is finished.</notice>"),
+        ]))
     );
 }
 

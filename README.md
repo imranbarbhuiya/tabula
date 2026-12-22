@@ -73,6 +73,11 @@ agent decides to show is written onto the screen while you watch. `--listen <add
 chooses where the page is served (a free loopback port by default), and `--front-model <id>`
 and `--writer-model <id>` choose the models that talk and that write. Ctrl-C stops it.
 
+A request to the model that talks is retried for about a minute when it fails. If it still
+fails, the page says so and keeps showing the last screen until you stop the process, and the
+terminal says why. The conversation is sent whole with every request and nothing shortens it
+yet, so a very long session ends this way too, once it outgrows what the model takes.
+
 Without a key, the same runtime plays a short canned exchange:
 
 ```sh

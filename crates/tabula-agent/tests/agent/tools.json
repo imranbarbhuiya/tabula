@@ -1,21 +1,23 @@
 [
   {
     "name": "open_surface",
-    "description": "Put a new surface on the screen. A writer then writes its document from your brief, and the document appears on screen as it is written. This returns at once, before the document exists: say briefly what you are putting up and carry on. A notice tells you when the document is finished or has failed. Use this only for something that is not on screen yet. To change a surface that is already there, use revise_surface.",
+    "description": "Put a new surface on the screen. A writer then writes its document from your brief, and the document appears on screen as it is written. This returns at once, before the document exists: say briefly what you are putting up and carry on. A notice tells you when the document is finished or has failed. Use this only for something that is not on screen yet. To change a surface that is already there, use revise_surface. The screen holds at most 8 surfaces, so close one that is no longer needed before you open another.",
     "parameters": {
       "additionalProperties": false,
       "properties": {
         "brief": {
-          "description": "Everything the writer needs, because it knows nothing of the conversation: what the document is for, the actual content or facts to present, anything that should move or update by itself, and the mood if it matters. Be specific and complete. A few sentences to a few paragraphs.",
+          "description": "Everything the writer needs, because it knows nothing of the conversation: what the document is for, the actual content or facts to present, anything that should move or update by itself, and the mood if it matters. Be specific and complete. A few sentences to a few paragraphs, and at most 8000 characters.",
+          "maxLength": 8000,
           "type": "string"
         },
         "id": {
           "description": "A short name you choose for the surface and refer to it by afterwards, such as \"tea-guide\" or \"timer\". Lowercase letters, digits and hyphens, at most 40 characters, and not the id of a surface already on screen.",
+          "maxLength": 40,
           "type": "string"
         },
         "placement": {
           "additionalProperties": false,
-          "description": "Where the surface goes. {\"kind\": \"fullscreen\"} fills the screen. {\"kind\": \"region\", \"x\": 0.5, \"y\": 0, \"w\": 0.5, \"h\": 1} is a rectangle in fractions of the screen: x and y are its top-left corner measured from the screen's top-left corner, w and h its width and height. All four are between 0 and 1, x + w and y + h are at most 1, and w and h are at least 0.1. The example is the right half; the left half is x 0, y 0, w 0.5, h 1. Give x, y, w and h for a region and leave them out for fullscreen.",
+          "description": "Where the surface goes. {\"kind\": \"fullscreen\"} fills the screen. {\"kind\": \"region\", \"x\": 0.5, \"y\": 0, \"w\": 0.5, \"h\": 1} is a rectangle in fractions of the screen: x and y are its top-left corner measured from the screen's top-left corner, w and h its width and height. All four are between 0 and 1, x + w and y + h are at most 1, and w and h are at least 0.1. The example is the right half; the left half is x 0, y 0, w 0.5, h 1. Give x, y, w and h for a region. For fullscreen give kind alone: a fullscreen placement with any of the four is refused.",
           "properties": {
             "h": {
               "maximum": 1,
@@ -51,7 +53,8 @@
           "type": "object"
         },
         "title": {
-          "description": "A few words naming what the surface shows, such as \"Tea guide\".",
+          "description": "A few words naming what the surface shows, such as \"Tea guide\". One line, at most 80 characters.",
+          "maxLength": 80,
           "type": "string"
         }
       },
@@ -71,7 +74,8 @@
       "additionalProperties": false,
       "properties": {
         "brief": {
-          "description": "For \"amend\", the change to make, such as \"make the steps numbered and add a sixth: enjoy\". For \"replace\", everything the writer needs for the new document, as for open_surface.",
+          "description": "For \"amend\", the change to make, such as \"make the steps numbered and add a sixth: enjoy\". For \"replace\", everything the writer needs for the new document, as for open_surface. At most 8000 characters.",
+          "maxLength": 8000,
           "type": "string"
         },
         "id": {
@@ -97,12 +101,12 @@
   },
   {
     "name": "arrange",
-    "description": "Move, resize, raise, focus, retitle or close surfaces. Takes a list of steps that are carried out in order as one change to the screen: if any step is wrong, none of them happens, and the error says which step and why. Surfaces may overlap, and one that was opened or raised later lies on top. Closing a surface that is still being written also stops the writing.",
+    "description": "Move, resize, raise, retitle or close surfaces. Takes a list of steps that are carried out in order as one change to the screen: if any step is wrong, none of them happens, and the error says which step and why. Surfaces may overlap, and one that was opened or raised later lies on top. Closing a surface that is still being written also stops the writing.",
     "parameters": {
       "additionalProperties": false,
       "properties": {
         "ops": {
-          "description": "The steps, in the order to carry them out.",
+          "description": "The steps, in the order to carry them out. At most 32.",
           "items": {
             "anyOf": [
               {
@@ -121,7 +125,7 @@
                   },
                   "placement": {
                     "additionalProperties": false,
-                    "description": "Where the surface goes. {\"kind\": \"fullscreen\"} fills the screen. {\"kind\": \"region\", \"x\": 0.5, \"y\": 0, \"w\": 0.5, \"h\": 1} is a rectangle in fractions of the screen: x and y are its top-left corner measured from the screen's top-left corner, w and h its width and height. All four are between 0 and 1, x + w and y + h are at most 1, and w and h are at least 0.1. The example is the right half; the left half is x 0, y 0, w 0.5, h 1. Give x, y, w and h for a region and leave them out for fullscreen.",
+                    "description": "Where the surface goes. {\"kind\": \"fullscreen\"} fills the screen. {\"kind\": \"region\", \"x\": 0.5, \"y\": 0, \"w\": 0.5, \"h\": 1} is a rectangle in fractions of the screen: x and y are its top-left corner measured from the screen's top-left corner, w and h its width and height. All four are between 0 and 1, x + w and y + h are at most 1, and w and h are at least 0.1. The example is the right half; the left half is x 0, y 0, w 0.5, h 1. Give x, y, w and h for a region. For fullscreen give kind alone: a fullscreen placement with any of the four is refused.",
                     "properties": {
                       "h": {
                         "maximum": 1,
@@ -187,30 +191,6 @@
               },
               {
                 "additionalProperties": false,
-                "description": "Give a surface the focus, or with id null take the focus from all of them.",
-                "properties": {
-                  "id": {
-                    "description": "The id of a surface that is on screen, or null.",
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "op": {
-                    "enum": [
-                      "focus"
-                    ],
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "op",
-                  "id"
-                ],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
                 "description": "Rename a surface. Its id stays the same.",
                 "properties": {
                   "id": {
@@ -224,7 +204,8 @@
                     "type": "string"
                   },
                   "title": {
-                    "description": "A few words naming what the surface shows, such as \"Tea guide\".",
+                    "description": "A few words naming what the surface shows, such as \"Tea guide\". One line, at most 80 characters.",
+                    "maxLength": 80,
                     "type": "string"
                   }
                 },
@@ -258,6 +239,7 @@
               }
             ]
           },
+          "maxItems": 32,
           "minItems": 1,
           "type": "array"
         }
@@ -270,7 +252,7 @@
   },
   {
     "name": "look",
-    "description": "See what is on the screen now: every surface from back to front with its id, title, placement and whether its document is complete, still being written or failed, and which surface has the focus. Give an id to also get that surface's document as HTML, for when you need to know exactly what it says.",
+    "description": "See what is on the screen now: every surface from back to front with its id, title, placement and whether its document is complete, still being written or failed. Give an id to also get that surface's document as HTML, for when you need to know exactly what it says. Of a document longer than 24000 characters you get the first 24000, marked as truncated.",
     "parameters": {
       "additionalProperties": false,
       "properties": {

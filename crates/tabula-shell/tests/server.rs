@@ -129,7 +129,12 @@ impl Page {
     /// Takes in one message. Ops that do not follow the page's scene fail the test, as they
     /// would make a real page render a wrong scene.
     async fn step(&mut self) {
-        match read(&mut self.socket).await {
+        let message = read(&mut self.socket).await;
+        self.take(message);
+    }
+
+    fn take(&mut self, message: ServerMessage<'static>) {
+        match message {
             ServerMessage::Hello { .. } => panic!("hello is sent once"),
             ServerMessage::Scene { epoch, scene } => {
                 self.scenes_received += 1;
@@ -171,6 +176,24 @@ impl Page {
                 .expect("the server should end the connection");
             if matches!(message, None | Some(Err(_) | Ok(Message::Close(_)))) {
                 return;
+            }
+        }
+    }
+
+    /// Takes in everything the server still sends, up to the close frame it ends the
+    /// connection with.
+    async fn follow_to_the_close(&mut self) -> CloseCode {
+        loop {
+            let message = timeout(PATIENCE, self.socket.next())
+                .await
+                .expect("the server should close the connection")
+                .expect("the server should send a close frame")
+                .unwrap();
+            match message {
+                Message::Close(frame) => {
+                    return frame.expect("the close frame should say why").code;
+                }
+                message => self.take(serde_json::from_str(message.to_text().unwrap()).unwrap()),
             }
         }
     }
@@ -959,6 +982,59 @@ async fn shutting_down_closes_pages_and_ends_the_lines() {
 
     assert_eq!(page.closed().await.0, CloseCode::Away);
     assert_eq!(timeout(PATIENCE, lines.recv()).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn what_was_published_before_shutting_down_reaches_the_page() {
+    // Whether a connection notices the stop before the frames that were published ahead of it
+    // is left to chance, so one round would prove little.
+    for round in 0..16 {
+        let shell = shell(false).await;
+        let mut runtime = Runtime::new(&shell);
+        let mut page = Page::connect(shell.local_addr()).await;
+        runtime.apply(vec![Op::Open {
+            surface: streaming_surface("guide", "<h1>Tea"),
+        }]);
+        page.reach(runtime.scene.revision()).await;
+
+        runtime.apply(vec![append("guide", "</h1>")]);
+        runtime.apply(vec![Op::FinishHtml { id: id("guide") }]);
+        let last_words = Caption {
+            speaker: Speaker::Model,
+            text: "That is all.".to_owned(),
+            is_final: true,
+        };
+        shell.handle.caption(last_words.clone());
+        timeout(PATIENCE, shell.shutdown()).await.unwrap();
+
+        assert_eq!(page.follow_to_the_close().await, CloseCode::Away);
+        assert_eq!(page.scene, runtime.scene, "round {round}");
+        assert_eq!(page.captions, [last_words], "round {round}");
+    }
+}
+
+#[tokio::test]
+async fn a_page_that_fell_behind_is_still_brought_to_the_last_scene_on_shutting_down() {
+    // Left to chance like the above, so played more than once.
+    for round in 0..8 {
+        let shell = shell(false).await;
+        let mut runtime = Runtime::new(&shell);
+        let mut page = Page::connect(shell.local_addr()).await;
+        runtime.apply(vec![Op::Open {
+            surface: streaming_surface("guide", ""),
+        }]);
+        page.reach(runtime.scene.revision()).await;
+
+        // More than a connection may fall behind by, published before it can send any.
+        for _ in 0..1_100 {
+            runtime.apply(vec![append("guide", "<p>tea</p>")]);
+        }
+        runtime.apply(vec![Op::FinishHtml { id: id("guide") }]);
+        timeout(PATIENCE, shell.shutdown()).await.unwrap();
+
+        assert_eq!(page.follow_to_the_close().await, CloseCode::Away);
+        assert_eq!(page.scene, runtime.scene, "round {round}");
+    }
 }
 
 /// Opens a connection and sends part of a request, as a client does that then stops. The

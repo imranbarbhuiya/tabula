@@ -12,6 +12,7 @@
 //! - [`tools`] are what the front model changes the screen with, and [`session_config`] is
 //!   the session that offers them.
 //! - [`Writer`] writes one document from a brief.
+//! - [`serve`] runs a runtime behind its shell until it is told to stop.
 //!
 //! ```no_run
 //! # async fn start(
@@ -26,7 +27,11 @@
 //! let lines = shell.lines.take().ok_or("text mode is on")?;
 //! let session = TextProvider::new(front).connect(session_config()).await?;
 //! println!("open {}", shell.url());
-//! Runtime::new(session, shell.handle.clone(), lines, Writer::new(writer)).run().await?;
+//! let runtime = Runtime::new(session, shell.handle.clone(), lines, Writer::new(writer));
+//! tabula_agent::serve(runtime, shell, async {
+//!     let _ = tokio::signal::ctrl_c().await;
+//! })
+//! .await?;
 //! # Ok(())
 //! # }
 //! ```
@@ -40,9 +45,11 @@ mod text;
 mod tools;
 mod writer;
 
+use std::error::Error;
 use std::time::Duration;
 
 use tabula_model::ResponseStream;
+use tabula_shell::Shell;
 
 pub use prompts::{FRONT_INSTRUCTIONS, WRITER_INSTRUCTIONS};
 pub use retry::RetryPolicy;
@@ -62,4 +69,42 @@ pub(crate) fn release(mut stream: ResponseStream) {
         let rest = async { while stream.next_item().await.is_some() {} };
         let _ = tokio::time::timeout(RELEASE_TIMEOUT, rest).await;
     });
+}
+
+/// Runs `runtime` behind `shell`, the shell it was made for, until `stop` resolves or the
+/// session ends, and then stops the shell.
+///
+/// When `stop` resolves, documents that are still being written are settled first, so that no
+/// page is left holding an unfinished one. Every page is sent the last of the screen and of
+/// the captions before its connection closes.
+///
+/// A session that fails does not take the screen down with it. The failure is written to
+/// standard error with its causes, and the shell keeps serving the last screen, under the
+/// caption that tells the person, until `stop` resolves. The failure is then returned.
+pub async fn serve(
+    runtime: Runtime,
+    shell: Shell,
+    stop: impl Future<Output = ()>,
+) -> Result<(), RuntimeError> {
+    tokio::pin!(stop);
+    let ended = runtime.run_until(&mut stop).await;
+    if let Err(error) = &ended {
+        eprintln!("tabula: {}", with_causes(error));
+        eprintln!("tabula: the page keeps showing the last screen until this is stopped");
+        stop.await;
+    }
+    shell.shutdown().await;
+    ended
+}
+
+/// An error with everything that led to it, on one line.
+pub(crate) fn with_causes(error: &dyn Error) -> String {
+    let mut line = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        line.push_str(": ");
+        line.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    line
 }

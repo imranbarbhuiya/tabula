@@ -239,7 +239,14 @@ async function check(context, report, url, shot) {
       await said(page, "model", "The timer is running.");
       const timer = await finishedFrame(page, "timer", "load");
       await timer.waitForFunction(() => Number(document.body.dataset.ticks) >= 2);
-      const clock = await timer.evaluate(() => document.getElementById("clock").textContent);
+      // Read together, so that the clock is held against the ticks it has counted and not
+      // against how long this check took to get here.
+      const { clock, ticks } = await timer.evaluate(() => ({
+        clock: document.getElementById("clock").textContent,
+        ticks: Number(document.body.dataset.ticks),
+      }));
+      const left = 300 - ticks;
+      const reading = [Math.floor(left / 60), left % 60].map((part) => String(part).padStart(2, "0")).join(":");
       const state = await snapshot(page);
       const rect = (id) => state.surfaces.find((surface) => surface.id === id)?.rect;
       await shot(page, "agent-03-guide-and-timer");
@@ -248,8 +255,9 @@ async function check(context, report, url, shot) {
           state.surfaces.length === 2 &&
           sameRect(rect("guide"), placed([0, 0, 0.6, 1], state.viewport)) &&
           sameRect(rect("timer"), placed([0.6, 0, 0.4, 1], state.viewport)) &&
-          /^04:5\d$/.test(clock),
-        seen: `guide at ${rounded(rect("guide"))}, timer at ${rounded(rect("timer"))}, clock reading ${clock}`,
+          ticks >= 2 &&
+          clock === reading,
+        seen: `guide at ${rounded(rect("guide"))}, timer at ${rounded(rect("timer"))}, clock reading ${clock} after ${ticks} ticks`,
       };
     },
   );
@@ -271,9 +279,13 @@ async function check(context, report, url, shot) {
 }
 
 let example;
+let url;
 let browser;
 try {
   example = startExample(exampleBinary());
+  // Waited for here, so that an example that exits instead of serving is caught as one that
+  // could not be started.
+  url = await example.url;
   const { chromium } = await loadPlaywright();
   browser = await launch(chromium);
 } catch (error) {
@@ -293,7 +305,7 @@ const shot = async (page, name) => {
 try {
   const context = await newContext(browser, errors);
   try {
-    await check(context, report, await example.url, shot);
+    await check(context, report, url, shot);
   } catch (error) {
     report.check("the check ran to its end", {
       ok: false,

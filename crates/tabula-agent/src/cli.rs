@@ -45,8 +45,14 @@ pub enum UsageError {
     },
 }
 
-/// Parses the arguments after the program name.
-pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, UsageError> {
+/// Parses the arguments after the program name. A request for help anywhere among them wins
+/// over everything else, mistakes included.
+pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Invocation, UsageError> {
+    let args: Vec<OsString> = args.collect();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(Invocation::Help);
+    }
+    let mut args = args.into_iter();
     let mut listen = None;
     let mut front_model = None;
     let mut writer_model = None;
@@ -58,8 +64,6 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, Usa
             ("--front-model", &mut front_model)
         } else if arg == "--writer-model" {
             ("--writer-model", &mut writer_model)
-        } else if arg == "--help" || arg == "-h" {
-            return Ok(Invocation::Help);
         } else {
             return Err(UsageError::UnexpectedArgument(arg));
         };
@@ -135,6 +139,12 @@ mod tests {
         assert_eq!(parse_strs(&["--help"]), Ok(Invocation::Help));
         assert_eq!(
             parse_strs(&["--listen", "127.0.0.1:0", "-h"]),
+            Ok(Invocation::Help)
+        );
+        assert_eq!(parse_strs(&["--bogus", "--help"]), Ok(Invocation::Help));
+        assert_eq!(parse_strs(&["--listen", "--help"]), Ok(Invocation::Help));
+        assert_eq!(
+            parse_strs(&["--front-model", "a", "--front-model", "b", "-h"]),
             Ok(Invocation::Help)
         );
     }

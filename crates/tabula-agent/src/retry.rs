@@ -4,12 +4,16 @@ use tabula_model::ModelError;
 
 /// When a request that failed is sent again. Only failures that
 /// [`ModelError::is_retryable`] allows are retried at all.
+///
+/// The default is what a [`Writer`](crate::Writer) uses: two quick retries, since a document
+/// that cannot be started soon is better reported as failed. A
+/// [`TextProvider`](crate::TextProvider) is more patient by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
-    /// How many times one request is sent again before the session fails.
+    /// How many times one request is sent again before it is given up.
     pub retries: u32,
-    /// The wait before the first retry when the provider did not ask for one of its own. It
-    /// doubles with every retry after that.
+    /// The wait before the first retry. It doubles with every retry after that. A provider
+    /// that says how long to wait is waited for that long instead.
     pub first_delay: Duration,
     /// The longest wait before any retry, whatever the provider asked for.
     pub longest_delay: Duration,

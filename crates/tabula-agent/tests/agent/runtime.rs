@@ -7,7 +7,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tabula_agent::{
-    Runtime, RuntimeError, TextProvider, WRITER_INSTRUCTIONS, Writer, session_config,
+    Runtime, RuntimeError, TextProvider, WRITER_INSTRUCTIONS, Writer, serve, session_config,
 };
 use tabula_live::{LiveError, Provider};
 use tabula_model::{
@@ -16,6 +16,7 @@ use tabula_model::{
 use tabula_scene::{Content, Op, Patch, Placement, Region, Scene, Surface, SurfaceId};
 use tabula_shell::{Caption, ServerMessage, Shell, ShellConfig, Speaker};
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 use tokio_tungstenite::tungstenite::Message;
@@ -103,17 +104,7 @@ impl Stage {
     }
 
     async fn start_with(front: impl Model + 'static, writer: Writer) -> Self {
-        let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
-        let mut shell = Shell::bind(any_port, ShellConfig { text_mode: true })
-            .await
-            .unwrap();
-        let lines = shell.lines.take().expect("text mode is on");
-        let session = TextProvider::new(front)
-            .with_retry(NO_DELAY)
-            .connect(session_config())
-            .await
-            .unwrap();
-        let runtime = Runtime::new(session, shell.handle.clone(), lines, writer);
+        let (shell, runtime) = shell_and_runtime(front, writer).await;
         let runtime = tokio::spawn(runtime.run());
         let page = Page::connect(shell.local_addr()).await;
         Self {
@@ -127,6 +118,49 @@ impl Stage {
     async fn stop(self) -> Result<(), RuntimeError> {
         self.shell.shutdown().await;
         self.runtime.await.expect("the runtime should not panic")
+    }
+}
+
+async fn shell_and_runtime(front: impl Model + 'static, writer: Writer) -> (Shell, Runtime) {
+    let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
+    let mut shell = Shell::bind(any_port, ShellConfig { text_mode: true })
+        .await
+        .unwrap();
+    let lines = shell.lines.take().expect("text mode is on");
+    let session = TextProvider::new(front)
+        .with_retry(NO_DELAY)
+        .connect(session_config())
+        .await
+        .unwrap();
+    let runtime = Runtime::new(session, shell.handle.clone(), lines, writer);
+    (shell, runtime)
+}
+
+/// A shell and a runtime behind it, run the way the binary runs them: until they are told to
+/// stop, which here is a message instead of Ctrl-C.
+struct Served {
+    addr: SocketAddr,
+    page: Page,
+    stop: oneshot::Sender<()>,
+    ended: JoinHandle<Result<(), RuntimeError>>,
+}
+
+impl Served {
+    async fn start(front: impl Model + 'static, writer: impl Model + 'static) -> Self {
+        let writer = Writer::new(writer).with_retry(NO_DELAY);
+        let (shell, runtime) = shell_and_runtime(front, writer).await;
+        let addr = shell.local_addr();
+        let (stop, stopped) = oneshot::channel();
+        let ended = tokio::spawn(serve(runtime, shell, async {
+            let _ = stopped.await;
+        }));
+        let page = Page::connect(addr).await;
+        Self {
+            addr,
+            page,
+            stop,
+            ended,
+        }
     }
 }
 
@@ -159,10 +193,10 @@ impl Page {
             ),
             "the first message must be hello, with text mode on"
         );
-        assert!(
-            matches!(page.read(deadline).await, ServerMessage::Scene { .. }),
-            "the second message must be the scene"
-        );
+        let ServerMessage::Scene { scene, .. } = page.read(deadline).await else {
+            panic!("the second message must be the scene");
+        };
+        page.scene = scene.into_owned();
         page
     }
 
@@ -184,7 +218,12 @@ impl Page {
     /// Takes in one message. Ops that do not follow from the page's scene fail the test, as
     /// they would make a real page lose track.
     async fn step(&mut self, deadline: Instant) {
-        match self.read(deadline).await {
+        let message = self.read(deadline).await;
+        self.take(message);
+    }
+
+    fn take(&mut self, message: ServerMessage<'static>) {
+        match message {
             ServerMessage::Hello { .. } => panic!("hello is sent once"),
             ServerMessage::Scene { .. } => panic!("the scene is only sent whole at the start"),
             ServerMessage::Ops { revision, ops } => {
@@ -205,6 +244,23 @@ impl Page {
         while !met(self) {
             assert!(Instant::now() < deadline, "waited too long for {what}");
             self.step(deadline).await;
+        }
+    }
+
+    /// Takes in everything the server still sends, until it closes the connection.
+    async fn until_closed(&mut self) {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let message = timeout_at(deadline, self.socket.next())
+                .await
+                .expect("the server should close the connection");
+            match message {
+                Some(Ok(Message::Text(text))) => {
+                    self.take(serde_json::from_str(text.as_str()).unwrap());
+                }
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                Some(Ok(other)) => panic!("the server sends text frames, not {other:?}"),
+            }
         }
     }
 
@@ -341,8 +397,7 @@ async fn a_typed_line_is_answered_with_captions_and_a_document_that_grows_on_scr
                 "title": "Tea guide",
                 "placement": { "kind": "fullscreen" },
                 "document": "writing"
-            }],
-            "focus": null
+            }]
         })
     );
     assert_eq!(
@@ -419,8 +474,7 @@ async fn surfaces_are_rearranged_looked_at_and_closed() {
                     { "op": "place", "id": "guide", "placement": { "kind": "region", "x": 0, "y": 0, "w": 0.5, "h": 1 } },
                     { "op": "place", "id": "timer", "placement": { "kind": "region", "x": 0.5, "y": 0, "w": 0.5, "h": 1 } },
                     { "op": "raise", "id": "guide" },
-                    { "op": "set_title", "id": "guide", "title": "Tea" },
-                    { "op": "focus", "id": "timer" }
+                    { "op": "set_title", "id": "guide", "title": "Tea" }
                 ] }),
             ),
             call("call_4", "look", json!({ "id": "guide" })),
@@ -466,7 +520,6 @@ async fn surfaces_are_rearranged_looked_at_and_closed() {
     assert_eq!(page.surface("guide").placement, left_half());
     assert_eq!(page.surface("guide").title, "Tea");
     assert_eq!(page.surface("timer").placement, right_half());
-    assert_eq!(page.scene.focus(), Some(&id("timer")));
     assert!(page.shows("guide", GUIDE) && page.shows("timer", TIMER));
 
     let answered = results(&front.requests()[5]);
@@ -489,8 +542,7 @@ async fn surfaces_are_rearranged_looked_at_and_closed() {
                             "placement": { "kind": "region", "x": 0.0, "y": 0.0, "w": 0.5, "h": 1.0 },
                             "document": "complete"
                         }
-                    ],
-                    "focus": "timer"
+                    ]
                 }
             }),
             false
@@ -506,7 +558,11 @@ async fn surfaces_are_rearranged_looked_at_and_closed() {
 
     assert_eq!(page.scene.surfaces().len(), 1);
     assert!(page.shows("guide", GUIDE));
-    assert_eq!(page.scene.focus(), None, "the focused surface was closed");
+    assert_eq!(
+        page.count_ops(|op| matches!(op, Op::Focus { .. })),
+        0,
+        "the keyboard stays with the line the person types into"
+    );
 }
 
 #[tokio::test]
@@ -618,12 +674,14 @@ async fn a_writer_that_fails_mid_document_leaves_a_note_and_the_person_is_told()
     )
     .await;
 
+    // The model is told the kind of failure in a fixed phrase, and none of the provider's
+    // own words.
     assert_eq!(
         news(&front.requests()[2]),
-        "<notice>Writing the document for surface `guide` failed: the model provider is \
-         overloaded: busy. The surface now shows only a short note saying that it could not be \
-         written. Tell the person that it did not work. You can try again with revise_surface, \
-         or close the surface.</notice>"
+        "<notice>Writing the document for surface `guide` failed: the writer's model is busy. \
+         The surface now shows only a short note saying that it could not be written. Tell the \
+         person that it did not work. You can try again with revise_surface, or close the \
+         surface.</notice>"
     );
     assert_eq!(
         writer.requests().len(),
@@ -889,6 +947,7 @@ async fn two_documents_are_written_at_the_same_time() {
 
 #[tokio::test]
 async fn a_writer_that_goes_silent_is_failed_instead_of_waited_for() {
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
     let front = ScriptedModel::new([
         vec![open_guide("call_1"), finish(StopReason::ToolUse)],
         says_nothing(),
@@ -896,18 +955,29 @@ async fn a_writer_that_goes_silent_is_failed_instead_of_waited_for() {
     ]);
     let model = Paced::default();
     let pen = model.response();
-    let writer = Writer::new(model).with_idle_timeout(Duration::from_millis(200));
+    let writer = Writer::new(model).with_idle_timeout(IDLE_TIMEOUT);
     let mut stage = Stage::start_with(front.clone(), writer).await;
     let page = &mut stage.page;
 
-    // Written ahead of the request, so that the silence is certain to come after it.
-    pen.write(GUIDE_START).await;
     page.type_line("show me how to make tea").await;
+    pen.write(GUIDE_START).await;
+    page.until("the document to start", |page| {
+        page.is_writing("guide", GUIDE_START)
+    })
+    .await;
+    settle().await;
+    assert_eq!(front.requests().len(), 2, "a slow writer is waited for");
+
+    // The writer now waits for its model and for nothing else, so the time it would wait is
+    // made to pass instead of sat through.
+    tokio::time::pause();
+    tokio::time::advance(IDLE_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::time::resume();
 
     page.hears(Speaker::Model, "That did not work.").await;
     assert!(matches!(page.document("guide"), Some((_, false))));
     assert!(
-        news(&front.requests()[2]).contains("failed: the writer went silent for 0.2 seconds."),
+        news(&front.requests()[2]).contains("failed: the writer took too long."),
         "{}",
         news(&front.requests()[2])
     );
@@ -963,9 +1033,9 @@ async fn a_revision_that_fails_leaves_the_document_that_was_there() {
     assert_eq!(page.count_ops(|op| matches!(op, Op::SetContent { .. })), 0);
     assert_eq!(
         news(&front.requests()[5]),
-        "<notice>Revising surface `guide` failed: the model provider rejected the credentials: \
-         invalid x-api-key. The surface still shows the document it had before. Tell the person \
-         that the change did not happen. You can try again with revise_surface.</notice>"
+        "<notice>Revising surface `guide` failed: the request to the writer's model was \
+         refused. The surface still shows the document it had before. Tell the person that the \
+         change did not happen. You can try again with revise_surface.</notice>"
     );
     let asked_for = news(&writer.requests()[1]);
     assert!(
@@ -984,7 +1054,10 @@ async fn a_revision_that_fails_leaves_the_document_that_was_there() {
     third.fail(ModelError::ConnectionLost(None)).await;
     page.hears(Speaker::Model, "Still no luck.").await;
     assert!(page.shows("guide", GUIDE));
-    assert!(news(&front.requests()[8]).contains("still shows the document it had before"));
+    assert!(news(&front.requests()[8]).contains(
+        "failed: the writing broke off before the end. The surface still shows the document it \
+         had before"
+    ));
 }
 
 #[tokio::test]
@@ -1227,9 +1300,380 @@ async fn a_writer_that_panics_fails_its_document_and_nothing_else() {
         "{note}"
     );
     assert!(
-        news(&front.requests()[2]).contains("failed: the writer stopped unexpectedly."),
+        news(&front.requests()[2]).contains("failed: something went wrong while writing."),
         "{}",
         news(&front.requests()[2])
     );
     assert!(!stage.runtime.is_finished(), "the runtime carries on");
+}
+
+#[tokio::test]
+async fn stopping_settles_open_documents_and_pages_are_sent_that_before_they_are_closed() {
+    // Whether a page's connection notices the stop before what was published just ahead of it
+    // is left to chance, so one round would prove little.
+    for round in 0..12 {
+        let front = ScriptedModel::new([
+            vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+            says("One moment."),
+        ]);
+        let writer = Paced::default();
+        let pen = writer.response();
+        let mut served = Served::start(front, writer).await;
+        let page = &mut served.page;
+        page.type_line("show me how to make tea").await;
+        page.hears(Speaker::Model, "One moment.").await;
+        pen.write(GUIDE_START).await;
+        page.until("the document to start", |page| {
+            page.is_writing("guide", GUIDE_START)
+        })
+        .await;
+
+        served.stop.send(()).unwrap();
+
+        page.until_closed().await;
+        let (note, open) = page.document("guide").unwrap();
+        assert!(
+            !open && note.contains("This could not be written."),
+            "round {round}: the page was left with {note:?}, still open: {open}"
+        );
+        pen.dropped().await;
+        assert!(matches!(served.ended.await.unwrap(), Ok(())));
+    }
+}
+
+#[tokio::test]
+async fn a_failed_session_leaves_its_last_screen_up_until_it_is_stopped() {
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)].into(),
+        ScriptedResponse::rejected(bad_key()),
+    ]);
+    let writer = Paced::default();
+    let pen = writer.response();
+    let mut served = Served::start(front, writer).await;
+    let page = &mut served.page;
+    let told = |page: &Page| {
+        page.captions.iter().any(|caption| {
+            caption.speaker == Speaker::Model && caption.text.starts_with("I can't reach the model")
+        })
+    };
+    let settled = |page: &Page| matches!(page.document("guide"), Some((note, false)) if note.contains("This could not be written."));
+
+    page.type_line("show me how to make tea").await;
+    page.until("the person to be told", told).await;
+    page.until("the document to be settled", settled).await;
+    pen.dropped().await;
+
+    settle().await;
+    assert!(
+        !served.ended.is_finished(),
+        "a session that failed must not take the screen down with it"
+    );
+    // A page that is opened only now still finds the screen.
+    let mut late = Page::connect(served.addr).await;
+    late.until("the last screen", settled).await;
+
+    served.stop.send(()).unwrap();
+    page.until_closed().await;
+    late.until_closed().await;
+    let ended = served.ended.await.unwrap();
+    assert!(
+        matches!(&ended, Err(RuntimeError::Session(LiveError::Provider(_)))),
+        "got {ended:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_second_amendment_before_the_first_has_begun_amends_the_document_on_screen() {
+    let amend = |call_id: &str, change: &str| {
+        vec![
+            call(
+                call_id,
+                "revise_surface",
+                json!({ "id": "guide", "mode": "amend", "brief": change }),
+            ),
+            finish(StopReason::ToolUse),
+        ]
+    };
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says_nothing(),
+        says_nothing(),
+        amend("call_2", "Make the heading green."),
+        says("Making it green."),
+        amend("call_3", "Add a sixth step."),
+        says("And a sixth step."),
+        says("Both done."),
+    ]);
+    let writer = Paced::default();
+    let first = writer.response();
+    let second = writer.response();
+    let third = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+
+    page.type_line("show me how to make tea").await;
+    page.until("the surface to open", |page| page.is_writing("guide", ""))
+        .await;
+    first.write(GUIDE).await;
+    first.finish(StopReason::EndTurn).await;
+    page.until("the guide", |page| page.shows("guide", GUIDE))
+        .await;
+    asked(&front, 3).await;
+    settle().await;
+
+    // The second change arrives before the writer of the first has written a word.
+    page.type_line("make the heading green").await;
+    page.hears(Speaker::Model, "Making it green.").await;
+    page.type_line("and add a sixth step").await;
+    page.hears(Speaker::Model, "And a sixth step.").await;
+    second.dropped().await;
+
+    assert!(page.shows("guide", GUIDE), "the document is still whole");
+    let asked_for = news(&writer.requests()[2]);
+    assert!(
+        asked_for.ends_with(&format!(
+            "The surface shows this document now:\n\n<current_document>\n{GUIDE}\n\
+             </current_document>\n\nChange to make:\nMake the heading green.\n\n\
+             A change asked for afterwards: Add a sixth step."
+        )),
+        "the rest of the document has to be kept, so the writer needs it: {asked_for}"
+    );
+
+    third.write(GREEN_GUIDE).await;
+    third.finish(StopReason::EndTurn).await;
+    page.hears(Speaker::Model, "Both done.").await;
+    assert!(page.shows("guide", GREEN_GUIDE));
+    assert_eq!(writer.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn a_refusal_replaces_what_the_model_had_begun_to_say() {
+    let front = ScriptedModel::new([vec![
+        text("Sure, first you take"),
+        finish(StopReason::Refusal),
+    ]]);
+    let mut stage = Stage::start(front, ScriptedModel::default()).await;
+    let page = &mut stage.page;
+
+    page.type_line("tell me something you won't").await;
+
+    page.hears(Speaker::Model, "I can't help with that.").await;
+    assert!(
+        page.was_said(Speaker::Model, "Sure, first you take"),
+        "what was said is settled as it stood: {:#?}",
+        page.captions
+    );
+    let run_together: Vec<&Caption> = page
+        .captions
+        .iter()
+        .filter(|caption| caption.text.contains("take I can't"))
+        .collect();
+    assert!(run_together.is_empty(), "{run_together:#?}");
+}
+
+#[tokio::test]
+async fn a_writer_that_holds_nothing_back_passes_every_piece_on_as_it_comes() {
+    const ENDING: &str = "<p>Enjoy.</p>";
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says_nothing(),
+        says_nothing(),
+    ]);
+    let reply = vec![
+        text(GUIDE_START),
+        text(GUIDE_REST),
+        text(ENDING),
+        finish(StopReason::EndTurn),
+    ];
+    let writer = Writer::new(ScriptedModel::new([reply]))
+        .with_retry(NO_DELAY)
+        .with_flush_interval(Duration::ZERO);
+    let mut stage = Stage::start_with(front, writer).await;
+    let page = &mut stage.page;
+
+    page.type_line("show me how to make tea").await;
+
+    page.until("the document to be finished", |page| {
+        page.shows("guide", &format!("{GUIDE}{ENDING}"))
+    })
+    .await;
+    assert_eq!(
+        page.count_ops(|op| matches!(op, Op::AppendHtml { .. })),
+        3,
+        "one patch for each piece the model sent"
+    );
+}
+
+#[tokio::test]
+async fn a_surface_closed_and_opened_again_while_it_is_written_shows_only_the_new_document() {
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says("One moment."),
+        vec![
+            call(
+                "call_2",
+                "arrange",
+                json!({ "ops": [{ "op": "close", "id": "guide" }] }),
+            ),
+            open("call_3", "guide", "Timer", json!({ "kind": "fullscreen" })),
+            finish(StopReason::ToolUse),
+        ],
+        says("A timer instead."),
+        says("There."),
+    ]);
+    let writer = Paced::default();
+    let first = writer.response();
+    let second = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+
+    page.type_line("show me how to make tea").await;
+    page.hears(Speaker::Model, "One moment.").await;
+    first.write(GUIDE_START).await;
+    page.until("the document to start", |page| {
+        page.is_writing("guide", GUIDE_START)
+    })
+    .await;
+
+    page.type_line("no, a timer").await;
+    page.hears(Speaker::Model, "A timer instead.").await;
+    first.dropped().await;
+    assert!(
+        page.is_writing("guide", ""),
+        "nothing of the first document is carried over"
+    );
+    assert_eq!(page.surface("guide").title, "Timer");
+
+    second.write(TIMER).await;
+    second.finish(StopReason::EndTurn).await;
+    page.hears(Speaker::Model, "There.").await;
+    assert!(page.shows("guide", TIMER));
+    settle().await;
+    let notices: Vec<String> = front
+        .requests()
+        .iter()
+        .map(news)
+        .filter(|news| news.contains("<notice>"))
+        .collect();
+    assert_eq!(
+        notices,
+        ["<notice>The document for surface `guide` is finished and on screen.</notice>"],
+        "the document that was called off is not reported"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_arrangement_that_would_close_a_surface_leaves_its_writing_alone() {
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says("One moment."),
+        vec![
+            call(
+                "call_2",
+                "arrange",
+                json!({ "ops": [
+                    { "op": "close", "id": "guide" },
+                    { "op": "raise", "id": "ghost" }
+                ] }),
+            ),
+            finish(StopReason::ToolUse),
+        ],
+        says("That did not work."),
+        says("There it is."),
+    ]);
+    let writer = Paced::default();
+    let pen = writer.response();
+    let mut stage = Stage::start(front.clone(), writer).await;
+    let page = &mut stage.page;
+
+    page.type_line("show me how to make tea").await;
+    page.hears(Speaker::Model, "One moment.").await;
+    pen.write(GUIDE_START).await;
+    page.until("the document to start", |page| {
+        page.is_writing("guide", GUIDE_START)
+    })
+    .await;
+
+    page.type_line("close it and raise the other one").await;
+    page.hears(Speaker::Model, "That did not work.").await;
+    assert_eq!(
+        results(&front.requests()[3]),
+        [(
+            json!({ "error": "ops[1]: id: there is no surface with id `ghost`. On screen: `guide`. Nothing was changed." }),
+            true
+        )]
+    );
+
+    // The surface is still there, and its document is still being written.
+    pen.write(GUIDE_REST).await;
+    pen.finish(StopReason::EndTurn).await;
+    page.hears(Speaker::Model, "There it is.").await;
+    assert!(page.shows("guide", GUIDE));
+    assert_eq!(page.count_ops(|op| matches!(op, Op::Close { .. })), 0);
+}
+
+#[tokio::test]
+async fn a_failed_surface_is_revised_from_what_was_asked_for_and_not_from_its_note() {
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says_nothing(),
+        says("That did not work."),
+        vec![
+            call(
+                "call_2",
+                "revise_surface",
+                json!({ "id": "guide", "mode": "amend", "brief": "Keep it to three steps." }),
+            ),
+            finish(StopReason::ToolUse),
+        ],
+        says("Trying again."),
+        says("There it is."),
+        vec![
+            call("call_3", "look", json!({})),
+            finish(StopReason::ToolUse),
+        ],
+        says_nothing(),
+    ]);
+    let writer = Paced::default();
+    let first = writer.response();
+    let second = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+
+    page.type_line("show me how to make tea").await;
+    first.write(GUIDE_START).await;
+    page.until("the document to start", |page| {
+        page.is_writing("guide", GUIDE_START)
+    })
+    .await;
+    first.fail(overloaded()).await;
+    page.hears(Speaker::Model, "That did not work.").await;
+    let (note, _) = page.document("guide").unwrap();
+    assert!(note.contains("This could not be written."), "{note}");
+
+    page.type_line("try again, shorter").await;
+    page.hears(Speaker::Model, "Trying again.").await;
+    assert!(
+        page.is_writing("guide", ""),
+        "the note makes way for the new document"
+    );
+    let asked_for = news(&writer.requests()[1]);
+    assert!(
+        asked_for.ends_with(&format!(
+            "Brief:\n{BRIEF}\n\nA change asked for afterwards: Keep it to three steps."
+        )) && !asked_for.contains("could not be written"),
+        "{asked_for}"
+    );
+
+    second.write(GUIDE).await;
+    second.finish(StopReason::EndTurn).await;
+    page.hears(Speaker::Model, "There it is.").await;
+    assert!(page.shows("guide", GUIDE));
+
+    page.type_line("what is on screen?").await;
+    asked(&front, 8).await;
+    assert_eq!(
+        results(&front.requests()[7])[0].0["screen"]["back_to_front"][0]["document"],
+        "complete"
+    );
 }

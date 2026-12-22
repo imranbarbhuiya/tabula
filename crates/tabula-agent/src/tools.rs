@@ -18,8 +18,22 @@ pub(crate) const LOOK: &str = "look";
 
 const MAX_ID_CHARS: usize = 40;
 const MAX_TITLE_CHARS: usize = 80;
-const MAX_BRIEF_CHARS: usize = 8_000;
+pub(crate) const MAX_BRIEF_CHARS: usize = 8_000;
 const MAX_STEPS: usize = 32;
+
+/// As many as a screen read from across a room can hold, and as many documents as are ever
+/// written at once.
+pub(crate) const MAX_SURFACES: usize = 8;
+
+/// The most of a document that `look` gives the front model, in characters.
+pub(crate) const MAX_LOOK_CHARS: usize = 24_000;
+
+/// The most of a refusal that is given back to the model, in characters. A refusal quotes
+/// what the model sent, and what it sent can be any length.
+const MAX_REFUSAL_CHARS: usize = 600;
+
+/// The most of a name the model made up that a refusal quotes, in characters.
+const MAX_QUOTED_CHARS: usize = 40;
 
 /// The least share of the screen's width or height a surface may take. A document is read
 /// from across a room, and nothing narrower can hold one.
@@ -42,7 +56,7 @@ pub fn tools() -> Vec<ToolSpec> {
     });
     let placement = json!({
         "type": "object",
-        "description": "Where the surface goes. {\"kind\": \"fullscreen\"} fills the screen. {\"kind\": \"region\", \"x\": 0.5, \"y\": 0, \"w\": 0.5, \"h\": 1} is a rectangle in fractions of the screen: x and y are its top-left corner measured from the screen's top-left corner, w and h its width and height. All four are between 0 and 1, x + w and y + h are at most 1, and w and h are at least 0.1. The example is the right half; the left half is x 0, y 0, w 0.5, h 1. Give x, y, w and h for a region and leave them out for fullscreen.",
+        "description": "Where the surface goes. {\"kind\": \"fullscreen\"} fills the screen. {\"kind\": \"region\", \"x\": 0.5, \"y\": 0, \"w\": 0.5, \"h\": 1} is a rectangle in fractions of the screen: x and y are its top-left corner measured from the screen's top-left corner, w and h its width and height. All four are between 0 and 1, x + w and y + h are at most 1, and w and h are at least 0.1. The example is the right half; the left half is x 0, y 0, w 0.5, h 1. Give x, y, w and h for a region. For fullscreen give kind alone: a fullscreen placement with any of the four is refused.",
         "properties": {
             "kind": { "type": "string", "enum": ["fullscreen", "region"] },
             "x": { "type": "number", "minimum": 0, "maximum": 1 },
@@ -55,24 +69,27 @@ pub fn tools() -> Vec<ToolSpec> {
     });
     let title = json!({
         "type": "string",
-        "description": "A few words naming what the surface shows, such as \"Tea guide\"."
+        "maxLength": MAX_TITLE_CHARS,
+        "description": format!("A few words naming what the surface shows, such as \"Tea guide\". One line, at most {MAX_TITLE_CHARS} characters.")
     });
 
     vec![
         ToolSpec {
             name: OPEN_SURFACE.to_owned(),
-            description: "Put a new surface on the screen. A writer then writes its document from your brief, and the document appears on screen as it is written. This returns at once, before the document exists: say briefly what you are putting up and carry on. A notice tells you when the document is finished or has failed. Use this only for something that is not on screen yet. To change a surface that is already there, use revise_surface.".to_owned(),
+            description: format!("Put a new surface on the screen. A writer then writes its document from your brief, and the document appears on screen as it is written. This returns at once, before the document exists: say briefly what you are putting up and carry on. A notice tells you when the document is finished or has failed. Use this only for something that is not on screen yet. To change a surface that is already there, use revise_surface. The screen holds at most {MAX_SURFACES} surfaces, so close one that is no longer needed before you open another."),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "id": {
                         "type": "string",
-                        "description": "A short name you choose for the surface and refer to it by afterwards, such as \"tea-guide\" or \"timer\". Lowercase letters, digits and hyphens, at most 40 characters, and not the id of a surface already on screen."
+                        "maxLength": MAX_ID_CHARS,
+                        "description": format!("A short name you choose for the surface and refer to it by afterwards, such as \"tea-guide\" or \"timer\". Lowercase letters, digits and hyphens, at most {MAX_ID_CHARS} characters, and not the id of a surface already on screen.")
                     },
                     "title": title,
                     "brief": {
                         "type": "string",
-                        "description": "Everything the writer needs, because it knows nothing of the conversation: what the document is for, the actual content or facts to present, anything that should move or update by itself, and the mood if it matters. Be specific and complete. A few sentences to a few paragraphs."
+                        "maxLength": MAX_BRIEF_CHARS,
+                        "description": format!("Everything the writer needs, because it knows nothing of the conversation: what the document is for, the actual content or facts to present, anything that should move or update by itself, and the mood if it matters. Be specific and complete. A few sentences to a few paragraphs, and at most {MAX_BRIEF_CHARS} characters.")
                     },
                     "placement": placement
                 },
@@ -94,7 +111,8 @@ pub fn tools() -> Vec<ToolSpec> {
                     },
                     "brief": {
                         "type": "string",
-                        "description": "For \"amend\", the change to make, such as \"make the steps numbered and add a sixth: enjoy\". For \"replace\", everything the writer needs for the new document, as for open_surface."
+                        "maxLength": MAX_BRIEF_CHARS,
+                        "description": format!("For \"amend\", the change to make, such as \"make the steps numbered and add a sixth: enjoy\". For \"replace\", everything the writer needs for the new document, as for open_surface. At most {MAX_BRIEF_CHARS} characters.")
                     }
                 },
                 "required": ["id", "mode", "brief"],
@@ -103,14 +121,15 @@ pub fn tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: ARRANGE.to_owned(),
-            description: "Move, resize, raise, focus, retitle or close surfaces. Takes a list of steps that are carried out in order as one change to the screen: if any step is wrong, none of them happens, and the error says which step and why. Surfaces may overlap, and one that was opened or raised later lies on top. Closing a surface that is still being written also stops the writing.".to_owned(),
+            description: "Move, resize, raise, retitle or close surfaces. Takes a list of steps that are carried out in order as one change to the screen: if any step is wrong, none of them happens, and the error says which step and why. Surfaces may overlap, and one that was opened or raised later lies on top. Closing a surface that is still being written also stops the writing.".to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "ops": {
                         "type": "array",
                         "minItems": 1,
-                        "description": "The steps, in the order to carry them out.",
+                        "maxItems": MAX_STEPS,
+                        "description": format!("The steps, in the order to carry them out. At most {MAX_STEPS}."),
                         "items": {
                             "anyOf": [
                                 {
@@ -130,19 +149,6 @@ pub fn tools() -> Vec<ToolSpec> {
                                     "properties": {
                                         "op": { "type": "string", "enum": ["raise"] },
                                         "id": id_of_existing
-                                    },
-                                    "required": ["op", "id"],
-                                    "additionalProperties": false
-                                },
-                                {
-                                    "type": "object",
-                                    "description": "Give a surface the focus, or with id null take the focus from all of them.",
-                                    "properties": {
-                                        "op": { "type": "string", "enum": ["focus"] },
-                                        "id": {
-                                            "type": ["string", "null"],
-                                            "description": "The id of a surface that is on screen, or null."
-                                        }
                                     },
                                     "required": ["op", "id"],
                                     "additionalProperties": false
@@ -178,7 +184,7 @@ pub fn tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: LOOK.to_owned(),
-            description: "See what is on the screen now: every surface from back to front with its id, title, placement and whether its document is complete, still being written or failed, and which surface has the focus. Give an id to also get that surface's document as HTML, for when you need to know exactly what it says.".to_owned(),
+            description: format!("See what is on the screen now: every surface from back to front with its id, title, placement and whether its document is complete, still being written or failed. Give an id to also get that surface's document as HTML, for when you need to know exactly what it says. Of a document longer than {MAX_LOOK_CHARS} characters you get the first {MAX_LOOK_CHARS}, marked as truncated."),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -255,30 +261,25 @@ struct LookArguments {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Step {
-    Place {
-        id: String,
-        placement: Value,
-    },
-    Raise {
-        id: String,
-    },
-    Focus {
-        // Without this the field could be left out, and a forgotten id would take the focus
-        // from every surface.
-        #[serde(deserialize_with = "Option::deserialize")]
-        id: Option<String>,
-    },
-    SetTitle {
-        id: String,
-        title: String,
-    },
-    Close {
-        id: String,
-    },
+    Place { id: String, placement: Value },
+    Raise { id: String },
+    SetTitle { id: String, title: String },
+    Close { id: String },
 }
 
 /// Checks the arguments of a call to the tool called `name`.
 pub(crate) fn parse(name: &str, arguments: Value) -> Result<Command, String> {
+    checked(name, arguments).map_err(|refusal| {
+        if refusal.chars().count() > MAX_REFUSAL_CHARS {
+            let kept: String = refusal.chars().take(MAX_REFUSAL_CHARS).collect();
+            format!("{kept}… (the rest of this message was left out)")
+        } else {
+            refusal
+        }
+    })
+}
+
+fn checked(name: &str, arguments: Value) -> Result<Command, String> {
     match name {
         OPEN_SURFACE => {
             let arguments: OpenArguments = object(arguments)?;
@@ -322,8 +323,9 @@ pub(crate) fn parse(name: &str, arguments: Value) -> Result<Command, String> {
             })
         }
         other => Err(format!(
-            "there is no tool called `{other}`. The tools are {OPEN_SURFACE}, {REVISE_SURFACE}, \
-             {ARRANGE} and {LOOK}."
+            "there is no tool called `{}`. The tools are {OPEN_SURFACE}, {REVISE_SURFACE}, \
+             {ARRANGE} and {LOOK}.",
+            quoted(other)
         )),
     }
 }
@@ -351,9 +353,6 @@ fn op(step: Value) -> Result<Op, String> {
         Step::Raise { id } => Op::Raise {
             id: surface_id("id", id)?,
         },
-        Step::Focus { id } => Op::Focus {
-            id: id.map(|id| surface_id("id", id)).transpose()?,
-        },
         Step::SetTitle { id, title: name } => Op::SetTitle {
             id: surface_id("id", id)?,
             title: title("title", name)?,
@@ -372,11 +371,21 @@ fn surface_id(field: &str, id: String) -> Result<SurfaceId, String> {
             .all(|character| matches!(character, 'a'..='z' | '0'..='9' | '-'));
     if !well_formed {
         return Err(format!(
-            "{field}: {id:?} is not a surface id. An id is 1 to {MAX_ID_CHARS} lowercase \
-             letters, digits and hyphens, such as \"tea-guide\"."
+            "{field}: {:?} is not a surface id. An id is 1 to {MAX_ID_CHARS} lowercase \
+             letters, digits and hyphens, such as \"tea-guide\".",
+            quoted(&id)
         ));
     }
     SurfaceId::new(id).map_err(|error| format!("{field}: {error}"))
+}
+
+/// As much of a name the model made up as a refusal repeats back to it.
+fn quoted(name: &str) -> String {
+    if name.chars().count() <= MAX_QUOTED_CHARS {
+        return name.to_owned();
+    }
+    let start: String = name.chars().take(MAX_QUOTED_CHARS).collect();
+    format!("{start}…")
 }
 
 fn title(field: &str, title: String) -> Result<String, String> {
@@ -412,9 +421,15 @@ fn brief(brief: String) -> Result<String, String> {
 }
 
 fn placement(field: &str, placement: Value) -> Result<Placement, String> {
-    if !placement.is_object() {
+    let Some(members) = placement.as_object() else {
         return Err(format!(
             "{field}: must be an object such as {{\"kind\": \"fullscreen\"}}"
+        ));
+    };
+    if members.get("kind").is_some_and(|kind| kind == "fullscreen") && members.len() > 1 {
+        return Err(format!(
+            "{field}: a fullscreen placement is {{\"kind\": \"fullscreen\"}} and nothing else. \
+             Remove x, y, w and h, or use kind \"region\" to put the surface in a rectangle."
         ));
     }
     let placement: Placement =
@@ -490,8 +505,6 @@ mod tests {
             json!({ "ops": [
                 { "op": "place", "id": "guide", "placement": { "kind": "fullscreen" } },
                 { "op": "raise", "id": "guide" },
-                { "op": "focus", "id": "guide" },
-                { "op": "focus", "id": null },
                 { "op": "set_title", "id": "guide", "title": "Tea" },
                 { "op": "close", "id": "timer" }
             ] }),
@@ -506,10 +519,6 @@ mod tests {
                         placement: Placement::Fullscreen
                     },
                     Op::Raise { id: id("guide") },
-                    Op::Focus {
-                        id: Some(id("guide"))
-                    },
-                    Op::Focus { id: None },
                     Op::SetTitle {
                         id: id("guide"),
                         title: "Tea".to_owned()
@@ -606,12 +615,19 @@ mod tests {
         assert_eq!(arrange(json!([])), "ops: give at least one step");
         assert_eq!(
             arrange(json!([raise, { "op": "move", "id": "guide" }])),
-            "ops[1]: unknown variant `move`, expected one of `place`, `raise`, `focus`, \
-             `set_title`, `close`"
+            "ops[1]: unknown variant `move`, expected one of `place`, `raise`, `set_title`, \
+             `close`"
         );
         assert_eq!(
-            arrange(json!([raise, raise, { "op": "focus" }])),
+            arrange(json!([raise, raise, { "op": "close" }])),
             "ops[2]: missing field `id`"
+        );
+        // The scene has a focus, but in text mode it would take the keyboard from the one
+        // place the person types, so the model is given no way to move it.
+        assert_eq!(
+            arrange(json!([{ "op": "focus", "id": "guide" }])),
+            "ops[0]: unknown variant `focus`, expected one of `place`, `raise`, `set_title`, \
+             `close`"
         );
         assert_eq!(
             arrange(json!([{ "op": "close", "id": "" }])),
@@ -623,12 +639,13 @@ mod tests {
                 raise,
                 { "op": "place", "id": "guide", "placement": { "kind": "fullscreen", "x": 0 } }
             ])),
-            "ops[1]: placement: unknown field `x`, there are no fields"
+            "ops[1]: placement: a fullscreen placement is {\"kind\": \"fullscreen\"} and nothing \
+             else. Remove x, y, w and h, or use kind \"region\" to put the surface in a rectangle."
         );
         assert_eq!(
             arrange(json!([{ "op": "open", "surface": {} }])),
-            "ops[0]: unknown variant `open`, expected one of `place`, `raise`, `focus`, \
-             `set_title`, `close`"
+            "ops[0]: unknown variant `open`, expected one of `place`, `raise`, `set_title`, \
+             `close`"
         );
         assert_eq!(
             arrange(json!(["close guide"])),
@@ -637,6 +654,90 @@ mod tests {
         assert_eq!(
             arrange(Value::Array(vec![raise; 33])),
             "ops: 33 steps are too many for one call, the most is 32"
+        );
+    }
+
+    #[test]
+    fn a_refusal_repeats_only_the_start_of_what_the_model_made_up() {
+        let long = "x".repeat(100_000);
+        let start = "x".repeat(40);
+
+        assert_eq!(
+            refusal(LOOK, json!({ "id": long })),
+            format!(
+                "id: \"{start}…\" is not a surface id. An id is 1 to 40 lowercase letters, \
+                 digits and hyphens, such as \"tea-guide\"."
+            )
+        );
+        assert_eq!(
+            refusal(&long, json!({})),
+            format!(
+                "there is no tool called `{start}…`. The tools are open_surface, \
+                 revise_surface, arrange and look."
+            )
+        );
+        let mut arguments = serde_json::Map::new();
+        arguments.insert(long, json!(1));
+        let unknown_field = refusal(LOOK, Value::Object(arguments));
+        assert!(
+            unknown_field.starts_with("arguments: unknown field `xxxx")
+                && unknown_field.ends_with("… (the rest of this message was left out)")
+                && unknown_field.chars().count() < 700,
+            "{} characters",
+            unknown_field.chars().count()
+        );
+    }
+
+    /// The properties of the arguments of the tool called `name`, as the model is told them.
+    fn properties(name: &str) -> Value {
+        let tool = tools().into_iter().find(|tool| tool.name == name).unwrap();
+        tool.parameters["properties"].clone()
+    }
+
+    #[test]
+    fn the_limits_that_are_enforced_are_the_ones_the_model_is_told() {
+        let open = |change: &dyn Fn(&mut Value)| {
+            let mut arguments = json!({
+                "id": "guide",
+                "title": "Guide",
+                "brief": "Five steps.",
+                "placement": { "kind": "fullscreen" }
+            });
+            change(&mut arguments);
+            parse(OPEN_SURFACE, arguments)
+        };
+        let told = properties(OPEN_SURFACE);
+
+        for (field, limit) in [("id", 40), ("title", 80), ("brief", 8_000)] {
+            assert_eq!(told[field]["maxLength"], limit, "{field}");
+            let description = told[field]["description"].as_str().unwrap();
+            assert!(
+                description.contains(&format!("at most {limit} characters")),
+                "{field}: {description}"
+            );
+            assert!(
+                open(&|arguments| arguments[field] = json!("x".repeat(limit))).is_ok(),
+                "{field} at its limit"
+            );
+            assert!(
+                open(&|arguments| arguments[field] = json!("x".repeat(limit + 1))).is_err(),
+                "{field} past its limit"
+            );
+        }
+        assert_eq!(properties(REVISE_SURFACE)["brief"]["maxLength"], 8_000);
+        assert_eq!(properties(ARRANGE)["ops"]["maxItems"], 32);
+
+        let described = |name: &str| {
+            let tool = tools().into_iter().find(|tool| tool.name == name).unwrap();
+            tool.description
+        };
+        assert!(described(OPEN_SURFACE).contains("at most 8 surfaces"));
+        assert!(described(LOOK).contains("longer than 24000 characters"));
+        assert!(FRONT_INSTRUCTIONS.contains("at most 8000 characters"));
+        assert!(FRONT_INSTRUCTIONS.contains("at most 8 surfaces"));
+        assert_eq!(
+            (MAX_SURFACES, MAX_LOOK_CHARS, MAX_BRIEF_CHARS),
+            (8, 24_000, 8_000)
         );
     }
 }

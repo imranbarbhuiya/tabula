@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::mem;
+use std::future;
 
 use serde_json::{Value, json};
 use tabula_live::{Event, Input, LiveError, Session, Speaker};
@@ -9,23 +9,23 @@ use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 
 use crate::captions::Captions;
-use crate::tools::{self, Command, Mode};
-use crate::writer::{Chunk, Commission, Outcome, Writer};
-
-/// As many as a screen read from across a room can hold, and as many documents as are ever
-/// written at once.
-const MAX_SURFACES: usize = 8;
+use crate::tools::{self, Command, MAX_BRIEF_CHARS, MAX_LOOK_CHARS, MAX_SURFACES, Mode};
+use crate::writer::{Chunk, Commission, Failure, Outcome, Writer};
 
 /// How many inputs may wait for the session before typed lines are left with the shell, which
 /// then keeps the page that sent them waiting.
 const MAX_WAITING_INPUTS: usize = 64;
 
 /// Pieces of documents that have been written and not yet put on screen. A writer that gets
-/// ahead of the screen waits, with its next piece growing meanwhile.
+/// ahead of the screen waits for room here, and reads no more of its response until it has it.
 const CHUNK_CAPACITY: usize = 32;
 
-/// The most of a document that `look` gives the front model, in characters.
-const MAX_LOOK_CHARS: usize = 24_000;
+/// The most that the changes kept for one document may come to, in characters: two of the
+/// longest a call can ask for.
+const MAX_KEPT_CHANGE_CHARS: usize = 2 * MAX_BRIEF_CHARS;
+
+/// What joins a change to what was asked for before it.
+const AFTERWARDS: &str = "\n\nA change asked for afterwards: ";
 
 /// What a surface shows when its first document could not be written.
 const FAILURE_NOTE: &str = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
@@ -79,9 +79,51 @@ pub struct Runtime {
 
 #[derive(Debug)]
 struct Document {
-    /// What the document was asked to be, with every change asked for since.
-    brief: String,
+    asked: Asked,
     state: State,
+}
+
+/// What a document was asked to be: the brief it was first written from, and the changes asked
+/// for since.
+///
+/// A document is written from this again only when it is amended while it is not whole on
+/// screen. So once the changes outgrow [`MAX_KEPT_CHANGE_CHARS`] the oldest are forgotten,
+/// rather than the amendment that brought them there refused.
+#[derive(Debug, Clone)]
+struct Asked {
+    brief: String,
+    changes: VecDeque<String>,
+}
+
+impl Asked {
+    fn new(brief: String) -> Self {
+        Self {
+            brief,
+            changes: VecDeque::new(),
+        }
+    }
+
+    fn amend(&mut self, change: String) {
+        self.changes.push_back(change);
+        while self
+            .changes
+            .iter()
+            .map(|change| change.chars().count())
+            .sum::<usize>()
+            > MAX_KEPT_CHANGE_CHARS
+        {
+            self.changes.pop_front();
+        }
+    }
+
+    /// The brief to write the document from when there is none to start from.
+    fn brief(&self) -> String {
+        self.changes
+            .iter()
+            .fold(self.brief.clone(), |brief, change| {
+                brief + AFTERWARDS + change
+            })
+    }
 }
 
 #[derive(Debug)]
@@ -99,6 +141,9 @@ struct Job {
     /// Whether the scene holds this job's document. Until its first piece arrives, a job that
     /// replaces a complete document leaves that document on screen.
     begun: bool,
+    /// The change this job makes to the complete document that was on screen when it started.
+    /// `None` when it writes its document from a brief alone.
+    change: Option<String>,
     fallback: Fallback,
 }
 
@@ -108,8 +153,8 @@ struct Fallback {
     /// The complete document that the new one took the place of on screen. `None` while that
     /// document is still on screen, and when there never was one.
     html: Option<String>,
-    /// The brief of that document.
-    brief: Option<String>,
+    /// What that document was asked to be.
+    asked: Option<Asked>,
 }
 
 impl Runtime {
@@ -142,15 +187,25 @@ impl Runtime {
     }
 
     /// Runs until the shell stops sending lines or the session ends. A session that failed is
-    /// an error, and the person is told with a caption before this returns.
+    /// an error, and the person is told with a caption before this returns. However it ends,
+    /// no document is left open: a surface whose document was still being written goes back
+    /// to the document it had, or shows the note that it could not be written.
     ///
     /// Dropping the future stops the runtime where it stands, and every document that is
-    /// being written with it.
-    pub async fn run(mut self) -> Result<(), RuntimeError> {
+    /// being written with it, so those stay open on screen. To stop it and leave the screen
+    /// settled, use [`run_until`](Self::run_until).
+    pub async fn run(self) -> Result<(), RuntimeError> {
+        self.run_until(future::pending()).await
+    }
+
+    /// Runs like [`run`](Self::run), and also ends, without an error, once `stop` resolves.
+    pub async fn run_until(mut self, stop: impl Future<Output = ()>) -> Result<(), RuntimeError> {
         // A handle of its own, so that room in the session is not borrowed from `self`.
         let inputs = self.inputs.clone();
+        tokio::pin!(stop);
         let ended = loop {
             tokio::select! {
+                () = &mut stop => break Ok(()),
                 line = self.lines.recv(), if self.waiting.len() < MAX_WAITING_INPUTS => {
                     match line {
                         Some(line) => self.waiting.push_back(Input::Text(line)),
@@ -257,7 +312,19 @@ impl Runtime {
                     },
                 }])
                 .map_err(|error| error.to_string())?;
-                self.commission(&id, brief, commission, true, Fallback::default());
+                let job = Job {
+                    begun: true,
+                    change: None,
+                    fallback: Fallback::default(),
+                    ..self.start_writing(&id, commission)
+                };
+                self.documents.insert(
+                    id.clone(),
+                    Document {
+                        asked: Asked::new(brief),
+                        state: State::Writing(job),
+                    },
+                );
                 Ok(json!({ "status": "writing", "id": id, "screen": self.screen() }))
             }
             Command::Revise { id, mode, brief } => {
@@ -286,39 +353,60 @@ impl Runtime {
             }
             Command::Look { id: None } => Ok(json!({ "screen": self.screen() })),
             Command::Look { id: Some(id) } => {
-                let surface = self.scene.surface(&id).ok_or_else(|| self.unknown(&id))?;
-                let document = match &surface.content {
-                    Content::Web { html, .. } => {
-                        let shown: String = html.chars().take(MAX_LOOK_CHARS).collect();
-                        let truncated = shown.len() < html.len();
-                        json!({ "id": id, "html": shown, "truncated": truncated })
-                    }
-                    Content::Client { app_id } => json!({ "id": id, "program": app_id }),
-                };
-                Ok(json!({ "screen": self.screen(), "document": document }))
+                let (_, html) = self.shown(&id)?;
+                let shown: String = html.chars().take(MAX_LOOK_CHARS).collect();
+                let truncated = shown.len() < html.len();
+                Ok(json!({
+                    "screen": self.screen(),
+                    "document": { "id": id, "html": shown, "truncated": truncated },
+                }))
             }
         }
     }
 
+    /// The surface with this id and the document it shows, as far as that has come.
+    fn shown(&self, id: &SurfaceId) -> Result<(&Surface, &str), String> {
+        match self.scene.surface(id) {
+            Some(
+                surface @ Surface {
+                    content: Content::Web { html, .. },
+                    ..
+                },
+            ) => Ok((surface, html)),
+            // Every surface of this scene was opened here, and so shows a document.
+            _ => Err(self.unknown(id)),
+        }
+    }
+
     fn revise(&mut self, id: &SurfaceId, mode: Mode, brief: String) -> Result<(), String> {
-        let surface = self.scene.surface(id).ok_or_else(|| self.unknown(id))?;
-        let Content::Web { html, .. } = &surface.content else {
-            return Err(format!(
-                "id: surface `{id}` shows a program, not a document, so there is nothing to \
-                 write again"
-            ));
-        };
+        let (surface, html) = self.shown(id)?;
         let title = surface.title.clone();
         let placement = surface.placement;
 
         let state = self.documents.get(id).map(|document| &document.state);
-        let whole = matches!(state, Some(State::Complete) | None);
+        // A revision that has not put anything on screen yet.
+        let waiting = match state {
+            Some(State::Writing(job)) if !job.begun => Some(job),
+            _ => None,
+        };
         // A complete document stays on screen until the new one starts to arrive. A failure
         // note or a half-written document is cleared now, for the new one to fill.
-        let stays_on_screen = whole || matches!(state, Some(State::Writing(job)) if !job.begun);
-        // An amendment starts from the document on screen when that is whole, and otherwise
-        // from everything that was asked for so far.
-        let current = (whole && mode == Mode::Amend).then(|| html.clone());
+        let stays_on_screen = waiting.is_some() || matches!(state, Some(State::Complete) | None);
+        // An amendment is made to the document on screen when that is whole, along with any
+        // change that was still waiting to be made to it. Otherwise it is written from
+        // everything that was asked for so far.
+        let change = match (mode, waiting) {
+            (Mode::Amend, None) if stays_on_screen => Some(brief.clone()),
+            (
+                Mode::Amend,
+                Some(Job {
+                    change: Some(waiting),
+                    ..
+                }),
+            ) => Some(format!("{waiting}{AFTERWARDS}{brief}")),
+            (Mode::Amend | Mode::Replace, _) => None,
+        };
+        let current = change.is_some().then(|| html.to_owned());
         if !stays_on_screen {
             self.apply(vec![Op::SetContent {
                 id: id.clone(),
@@ -327,14 +415,14 @@ impl Runtime {
             .map_err(|error| error.to_string())?;
         }
 
-        let (brief_so_far, state) = match self.documents.remove(id) {
-            Some(document) => (Some(document.brief), document.state),
+        let (earlier, state) = match self.documents.remove(id) {
+            Some(document) => (Some(document.asked), document.state),
             None => (None, State::Complete),
         };
         let fallback = match state {
             State::Complete => Fallback {
                 html: None,
-                brief: brief_so_far.clone(),
+                asked: earlier.clone(),
             },
             State::Failed => Fallback::default(),
             State::Writing(job) => {
@@ -342,37 +430,40 @@ impl Runtime {
                 job.fallback
             }
         };
-
-        let kept_brief = match (mode, brief_so_far) {
-            (Mode::Amend, Some(earlier)) => {
-                format!("{earlier}\n\nA change asked for afterwards: {brief}")
+        let asked = match (mode, earlier) {
+            (Mode::Amend, Some(mut asked)) => {
+                asked.amend(brief);
+                asked
             }
-            (Mode::Amend, None) | (Mode::Replace, _) => brief.clone(),
+            (Mode::Amend, None) | (Mode::Replace, _) => Asked::new(brief),
         };
+
         let commission = Commission {
             title,
             placement,
             // The writer of an amendment is given the document, so the change is all it needs.
-            brief: if current.is_some() {
-                brief
-            } else {
-                kept_brief.clone()
-            },
+            brief: change.clone().unwrap_or_else(|| asked.brief()),
             current,
         };
-        self.commission(id, kept_brief, commission, !stays_on_screen, fallback);
+        let job = Job {
+            begun: !stays_on_screen,
+            change,
+            fallback,
+            ..self.start_writing(id, commission)
+        };
+        self.documents.insert(
+            id.clone(),
+            Document {
+                asked,
+                state: State::Writing(job),
+            },
+        );
         Ok(())
     }
 
-    /// Starts the writing of a surface's document.
-    fn commission(
-        &mut self,
-        id: &SurfaceId,
-        brief: String,
-        commission: Commission,
-        begun: bool,
-        fallback: Fallback,
-    ) {
+    /// Starts a writer on a surface's document. The job it gives is one that has put nothing
+    /// on screen and has nothing to go back to.
+    fn start_writing(&mut self, id: &SurfaceId, commission: Commission) -> Job {
         let serial = self.next_serial;
         self.next_serial += 1;
         let task = self.writing.spawn(self.writer.clone().write(
@@ -381,18 +472,13 @@ impl Runtime {
             serial,
             self.chunk_sender.clone(),
         ));
-        self.documents.insert(
-            id.clone(),
-            Document {
-                brief,
-                state: State::Writing(Job {
-                    serial,
-                    task,
-                    begun,
-                    fallback,
-                }),
-            },
-        );
+        Job {
+            serial,
+            task,
+            begun: false,
+            change: None,
+            fallback: Fallback::default(),
+        }
     }
 
     /// Puts the next piece of a document on screen, unless its writing was called off.
@@ -432,7 +518,11 @@ impl Runtime {
             }
         };
         if let Err(error) = self.apply(vec![op]) {
-            self.conclude(&surface, Outcome::Failed(error.to_string()));
+            let outcome = Outcome::Failed {
+                failure: Failure::Other,
+                raw: error.to_string(),
+            };
+            self.conclude(&surface, outcome);
         }
     }
 
@@ -443,7 +533,10 @@ impl Runtime {
             Err(error) if error.is_cancelled() => return,
             Err(error) => (
                 error.id(),
-                Outcome::Failed("the writer stopped unexpectedly".to_owned()),
+                Outcome::Failed {
+                    failure: Failure::Other,
+                    raw: format!("the writer stopped unexpectedly: {error}"),
+                },
             ),
         };
         // The task is over, so every piece it sent is waiting here, and belongs on screen
@@ -462,26 +555,24 @@ impl Runtime {
 
     /// Settles a surface whose writing has ended, and tells the front model how.
     fn conclude(&mut self, surface: &SurfaceId, outcome: Outcome) {
-        let Some(document) = self.documents.get_mut(surface) else {
-            return;
-        };
-        let State::Writing(job) = mem::replace(&mut document.state, State::Complete) else {
+        let Some(job) = self.take_job(surface) else {
             return;
         };
         job.task.abort();
 
         let cut_off = matches!(outcome, Outcome::CutOff);
         let failure = match outcome {
-            Outcome::Failed(reason) => Some(reason),
-            Outcome::Finished | Outcome::CutOff if !job.begun => {
-                Some("the writer wrote nothing".to_owned())
-            }
+            Outcome::Failed { failure, raw } => Some((failure, raw)),
+            Outcome::Finished | Outcome::CutOff if !job.begun => Some((
+                Failure::Empty,
+                "the writer ended without a piece of the document".to_owned(),
+            )),
             Outcome::Finished | Outcome::CutOff => self
                 .apply(vec![Op::FinishHtml {
                     id: surface.clone(),
                 }])
                 .err()
-                .map(|error| error.to_string()),
+                .map(|error| (Failure::Other, error.to_string())),
         };
         let notice = match failure {
             None if cut_off => format!(
@@ -490,7 +581,11 @@ impl Runtime {
                  revise it with a brief that asks for less."
             ),
             None => format!("The document for surface `{surface}` is finished and on screen."),
-            Some(reason) => {
+            Some((failure, raw)) => {
+                // The front model is told the kind of failure in a fixed phrase, which it may
+                // say aloud. What the provider said goes here, for whoever runs the system.
+                eprintln!("tabula: writing the document of surface `{surface}` failed: {raw}");
+                let reason = failure.phrase();
                 if self.settle_failed(surface, job) {
                     format!(
                         "Revising surface `{surface}` failed: {reason}. The surface still shows \
@@ -513,10 +608,23 @@ impl Runtime {
         self.waiting.push_back(Input::Notice(notice));
     }
 
+    /// Takes the job of a document that is being written, which leaves the document complete.
+    /// A document in any other state is left as it is.
+    fn take_job(&mut self, surface: &SurfaceId) -> Option<Job> {
+        let Document { asked, state } = self.documents.remove(surface)?;
+        let (state, job) = match state {
+            State::Writing(job) => (State::Complete, Some(job)),
+            settled => (settled, None),
+        };
+        self.documents
+            .insert(surface.clone(), Document { asked, state });
+        job
+    }
+
     /// Takes a failed job's unfinished document off the screen. Returns whether the surface
     /// shows the complete document it had before, rather than the failure note.
     fn settle_failed(&mut self, surface: &SurfaceId, job: Job) -> bool {
-        let Fallback { html, brief } = job.fallback;
+        let Fallback { html, asked } = job.fallback;
         let restored = !job.begun || html.is_some();
         if job.begun {
             // This fails only for a surface that is no longer on screen, and then no document
@@ -532,8 +640,8 @@ impl Runtime {
         if let Some(document) = self.documents.get_mut(surface) {
             if !restored {
                 document.state = State::Failed;
-            } else if let Some(brief) = brief {
-                document.brief = brief;
+            } else if let Some(asked) = asked {
+                document.asked = asked;
             }
         }
         restored
@@ -549,10 +657,7 @@ impl Runtime {
             .map(|(id, _)| id.clone())
             .collect();
         for surface in unfinished {
-            let Some(document) = self.documents.get_mut(&surface) else {
-                continue;
-            };
-            if let State::Writing(job) = mem::replace(&mut document.state, State::Complete) {
+            if let Some(job) = self.take_job(&surface) {
                 self.settle_failed(&surface, job);
             }
         }
@@ -577,23 +682,11 @@ impl Runtime {
             .surfaces()
             .iter()
             .map(|surface| {
-                let document = match (&surface.content, self.documents.get(&surface.id)) {
-                    (Content::Client { .. }, _) => "program",
-                    (
-                        _,
-                        Some(Document {
-                            state: State::Writing(_),
-                            ..
-                        }),
-                    ) => "writing",
-                    (
-                        _,
-                        Some(Document {
-                            state: State::Failed,
-                            ..
-                        }),
-                    ) => "failed",
-                    (Content::Web { .. }, _) => "complete",
+                let state = self.documents.get(&surface.id);
+                let document = match state.map(|document| &document.state) {
+                    Some(State::Writing(_)) => "writing",
+                    Some(State::Failed) => "failed",
+                    Some(State::Complete) | None => "complete",
                 };
                 json!({
                     "id": surface.id,
@@ -603,7 +696,7 @@ impl Runtime {
                 })
             })
             .collect();
-        json!({ "back_to_front": surfaces, "focus": self.scene.focus() })
+        json!({ "back_to_front": surfaces })
     }
 
     /// Why an arrangement was refused, with what the model needs to put it right.
@@ -643,5 +736,45 @@ fn unfinished(html: &str) -> Content {
     Content::Web {
         html: html.to_owned(),
         streaming: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_asked_for_is_the_brief_and_then_every_change_in_order() {
+        let mut asked = Asked::new("Five steps for a pot of tea.".to_owned());
+        asked.amend("Make the heading green.".to_owned());
+        asked.amend("Add a sixth step.".to_owned());
+
+        assert_eq!(
+            asked.brief(),
+            "Five steps for a pot of tea.\n\n\
+             A change asked for afterwards: Make the heading green.\n\n\
+             A change asked for afterwards: Add a sixth step."
+        );
+    }
+
+    #[test]
+    fn the_oldest_changes_are_forgotten_once_they_outgrow_what_is_kept() {
+        let mut asked = Asked::new("Five steps for a pot of tea.".to_owned());
+        for number in 0..100 {
+            asked.amend(format!(
+                "Change {number}: {}",
+                "x".repeat(MAX_BRIEF_CHARS - 20)
+            ));
+        }
+
+        let brief = asked.brief();
+        assert!(
+            brief.chars().count() <= 3 * MAX_BRIEF_CHARS + 2 * AFTERWARDS.len(),
+            "{} characters are kept",
+            brief.chars().count()
+        );
+        assert!(brief.starts_with("Five steps for a pot of tea."));
+        assert!(brief.contains("Change 98:") && brief.contains("Change 99:"));
+        assert!(!brief.contains("Change 97:"));
     }
 }

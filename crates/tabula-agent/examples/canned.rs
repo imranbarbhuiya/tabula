@@ -8,15 +8,16 @@
 //!
 //! Open the printed URL and type anything. The first line is answered with a tea guide that is
 //! written onto the screen as you watch, the second with a timer beside it. The script holds
-//! no more than that, so a third line ends the example. The address defaults to a free port on
-//! the loopback interface.
+//! no more than that, so a third line fails the session: the page says so and keeps showing
+//! the screen. Ctrl-C stops the example. The address defaults to a free port on the loopback
+//! interface.
 
 use std::error::Error;
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tabula_agent::{Runtime, TextProvider, Writer, session_config};
+use tabula_agent::{Runtime, TextProvider, Writer, serve, session_config};
 use tabula_live::Provider;
 use tabula_model::{
     Block, Model, ModelFuture, Request, ResponseStream, ScriptedModel, StopReason, StreamItem,
@@ -228,10 +229,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     );
     println!("shell: {}", shell.url());
 
-    let ended = tokio::select! {
-        ended = runtime.run() => ended.map_err(Box::<dyn Error>::from),
-        interrupted = tokio::signal::ctrl_c() => interrupted.map_err(Box::<dyn Error>::from),
-    };
-    shell.shutdown().await;
-    ended
+    serve(runtime, shell, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await?;
+    Ok(())
 }

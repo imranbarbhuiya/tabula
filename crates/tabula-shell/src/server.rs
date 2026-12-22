@@ -1,9 +1,10 @@
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
+use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade, close_code};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -14,9 +15,9 @@ use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use tabula_scene::{Op, Scene};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::error::ShellError;
@@ -29,11 +30,20 @@ const LINE_CAPACITY: usize = 64;
 /// A page only ever sends typed lines.
 const MAX_CLIENT_MESSAGE_BYTES: usize = 64 * 1024;
 
+/// How many sockets may wait for the server to give them a task. A handshake that finds no room
+/// waits for it.
+const SOCKET_BACKLOG: usize = 16;
+
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long a connection that is busy when the server stops is given to finish. The page's
 /// files are small and local, so one that takes longer is not going to.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
+/// How long a page is given, once the server stops, to take what was published before that.
+/// It is half of [`SHUTDOWN_GRACE`], so that a page which has stopped reading still leaves
+/// time for its close frame.
+const DELIVERY_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// How long to leave the listener alone after it fails for a reason of the machine's, such as
 /// having no file descriptor to spare, rather than of one connection's.
@@ -98,8 +108,9 @@ pub struct ShellConfig {
 }
 
 /// A running shell server. Dropping it stops the server; [`Shell::shutdown`] also waits for it.
-/// Either way a connection that is in the middle of a request gets a moment to finish and is
-/// then cut off.
+/// Either way a page is sent everything that was published before the server stopped, and is
+/// then closed. A connection that is in the middle of a request, or a page that does not take
+/// what it is sent, gets a moment to finish and is then cut off.
 #[derive(Debug)]
 pub struct Shell {
     pub handle: ShellHandle,
@@ -133,16 +144,19 @@ impl Shell {
             (None, None)
         };
         let (stopping, stopped) = watch::channel(false);
+        let (sockets_tx, sockets_rx) = mpsc::channel(SOCKET_BACKLOG);
 
-        let router = router(
-            Page {
-                feed: Arc::clone(&feed),
-                lines: lines_tx,
-                stopped: stopped.clone(),
-            },
-            local_addr,
-        );
-        let server = tokio::spawn(serve(listener, router, stopped));
+        let page = Page {
+            feed: Arc::clone(&feed),
+            lines: lines_tx,
+            stopped,
+        };
+        let server = tokio::spawn(serve(
+            listener,
+            router(sockets_tx, local_addr),
+            page,
+            sockets_rx,
+        ));
 
         Ok(Self {
             handle: ShellHandle { feed },
@@ -162,8 +176,8 @@ impl Shell {
         format!("http://{}/", self.local_addr)
     }
 
-    /// Closes every connection and waits for the server to stop, which takes no longer than a
-    /// moment whatever its clients do.
+    /// Sends every page what was published up to now, closes every connection and waits for
+    /// the server to stop, which takes no longer than a moment whatever its clients do.
     pub async fn shutdown(mut self) {
         self.stopping.send_replace(true);
         if let Err(join) = (&mut self.server).await {
@@ -224,26 +238,41 @@ struct Page {
 }
 
 /// Accepts connections until the server is told to stop, then gives those still busy
-/// [`SHUTDOWN_GRACE`] and ends the rest. Every connection is a task of this one's, so none
-/// outlives it.
-async fn serve(listener: TcpListener, router: Router, stopped: watch::Receiver<bool>) {
+/// [`SHUTDOWN_GRACE`] and ends the rest. Every connection is a task of this one's, a page's
+/// socket included, so none outlives it and all of them are waited for.
+async fn serve(
+    listener: TcpListener,
+    router: Router,
+    page: Page,
+    mut sockets: mpsc::Receiver<WebSocket>,
+) {
     let mut connections = JoinSet::new();
-    let stop = until_stopped(stopped.clone());
+    let stop = until_stopped(page.stopped.clone());
     tokio::pin!(stop);
     loop {
         tokio::select! {
             () = &mut stop => break,
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    connections.spawn(serve_connection(stream, router.clone(), stopped.clone()));
+                    let stopped = page.stopped.clone();
+                    connections.spawn(serve_connection(stream, router.clone(), stopped));
                 }
                 Err(error) if is_of_one_connection(&error) => {}
                 Err(_) => tokio::time::sleep(ACCEPT_RETRY).await,
             },
+            Some(socket) = sockets.recv() => {
+                connections.spawn(connection(socket, page.clone()));
+            }
             Some(_) = connections.join_next() => {}
         }
     }
     drop(listener);
+    // A socket that was on its way here is closed like the others. One that arrives later
+    // finds no one to take it and is dropped.
+    sockets.close();
+    while let Some(socket) = sockets.recv().await {
+        connections.spawn(connection(socket, page.clone()));
+    }
 
     let finished = async { while connections.join_next().await.is_some() {} };
     if tokio::time::timeout(SHUTDOWN_GRACE, finished)
@@ -263,8 +292,8 @@ fn is_of_one_connection(error: &std::io::Error) -> bool {
     )
 }
 
-/// Answers the requests of one connection. A request that becomes a WebSocket leaves this task
-/// for one of its own, which watches `stopped` itself.
+/// Answers the requests of one connection. A request that becomes a WebSocket leaves this task:
+/// its socket goes to [`serve`], which gives it a task that watches for the stop itself.
 async fn serve_connection(stream: TcpStream, router: Router, stopped: watch::Receiver<bool>) {
     let connection = http1::Builder::new()
         .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router))
@@ -279,7 +308,7 @@ async fn serve_connection(stream: TcpStream, router: Router, stopped: watch::Rec
     let _ = connection.await;
 }
 
-fn router(page: Page, bound: SocketAddr) -> Router {
+fn router(sockets: mpsc::Sender<WebSocket>, bound: SocketAddr) -> Router {
     let mut router = Router::new()
         .route(
             "/",
@@ -299,7 +328,7 @@ fn router(page: Page, bound: SocketAddr) -> Router {
     router
         .layer(middleware::from_fn(keep_surfaces_in_place))
         .layer(middleware::from_fn_with_state(bound, refuse_other_hosts))
-        .with_state(page)
+        .with_state(sockets)
 }
 
 /// Answers a navigation that would replace a surface's document with nothing at all, which
@@ -366,7 +395,7 @@ fn document(content_type: &'static str, policy: &'static str, body: &'static str
 }
 
 async fn upgrade(
-    State(page): State<Page>,
+    State(sockets): State<mpsc::Sender<WebSocket>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -379,7 +408,10 @@ async fn upgrade(
     }
     upgrade
         .max_message_size(MAX_CLIENT_MESSAGE_BYTES)
-        .on_upgrade(move |socket| connection(socket, page))
+        .on_upgrade(move |socket| async move {
+            // An error means the server has stopped, and dropping the socket ends it.
+            let _ = sockets.send(socket).await;
+        })
 }
 
 /// A browser names the origin of the document that opens a WebSocket, and a surface's document
@@ -397,18 +429,72 @@ fn is_own_origin(headers: &HeaderMap) -> bool {
         .is_some_and(|(_, authority)| authority.eq_ignore_ascii_case(host))
 }
 
+/// What one page is still to be sent.
+#[derive(Default)]
+struct Outbox {
+    /// The frames taken from the feed whose sending has not finished, oldest first. A frame
+    /// stays at the front until it is sent, so one whose sending was broken off is sent again,
+    /// and the protocol lets a page skip what it already has.
+    unsent: VecDeque<Utf8Bytes>,
+    /// Where the frames after those come from. `None` until the page has been greeted.
+    live: Option<broadcast::Receiver<Utf8Bytes>>,
+}
+
 async fn connection(mut socket: WebSocket, page: Page) {
+    let mut outbox = Outbox::default();
     let stopped = tokio::select! {
-        () = mirror(&mut socket, &page) => false,
+        () = mirror(&mut socket, &page, &mut outbox) => false,
         () = until_stopped(page.stopped.clone()) => true,
     };
     if stopped {
+        // The stop can win over frames that were published before it. They are owed to the
+        // page all the same, for as long as it takes them.
+        let published = deliver_published(&mut socket, &page.feed, &mut outbox);
+        let _ = tokio::time::timeout(DELIVERY_TIMEOUT, published).await;
         close(&mut socket, close_code::AWAY, "the shell is shutting down").await;
     }
 }
 
+/// Sends a page everything the feed holds for it, without waiting for more. Stops early when
+/// the page is gone.
+async fn deliver_published(socket: &mut WebSocket, feed: &Feed, outbox: &mut Outbox) {
+    let Some(live) = &mut outbox.live else {
+        return;
+    };
+    loop {
+        if send_all(socket, &mut outbox.unsent).await.is_err() {
+            return;
+        }
+        match live.try_recv() {
+            Ok(frame) => outbox.unsent.push_back(frame),
+            // The page fell too far behind to be sent what it missed, so it starts again from
+            // a scene.
+            Err(TryRecvError::Lagged(_)) => {
+                let Subscription {
+                    catch_up,
+                    live: fresh,
+                } = feed.subscribe();
+                outbox.unsent = catch_up.into();
+                *live = fresh;
+            }
+            Err(TryRecvError::Empty | TryRecvError::Closed) => return,
+        }
+    }
+}
+
+async fn send_all(
+    socket: &mut WebSocket,
+    unsent: &mut VecDeque<Utf8Bytes>,
+) -> Result<(), axum::Error> {
+    while let Some(frame) = unsent.front() {
+        socket.send(Message::Text(frame.clone())).await?;
+        unsent.pop_front();
+    }
+    Ok(())
+}
+
 /// Keeps one page on the current scene until it leaves or breaks the protocol.
-async fn mirror(socket: &mut WebSocket, page: &Page) {
+async fn mirror(socket: &mut WebSocket, page: &Page, outbox: &mut Outbox) {
     let hello = encode(&ServerMessage::Hello {
         text_mode: page.lines.is_some(),
         max_message_bytes: MAX_CLIENT_MESSAGE_BYTES,
@@ -423,18 +509,19 @@ async fn mirror(socket: &mut WebSocket, page: &Page) {
     let mut waiting: Option<String> = None;
 
     loop {
-        let Subscription { catch_up, mut live } = page.feed.subscribe();
-        for frame in catch_up {
-            if socket.send(Message::Text(frame)).await.is_err() {
-                return;
-            }
+        let Subscription { catch_up, live } = page.feed.subscribe();
+        outbox.unsent = catch_up.into();
+        let live = outbox.live.insert(live);
+        if send_all(socket, &mut outbox.unsent).await.is_err() {
+            return;
         }
 
         loop {
             tokio::select! {
                 frame = live.recv() => match frame {
                     Ok(frame) => {
-                        if socket.send(Message::Text(frame)).await.is_err() {
+                        outbox.unsent.push_back(frame);
+                        if send_all(socket, &mut outbox.unsent).await.is_err() {
                             return;
                         }
                     }
