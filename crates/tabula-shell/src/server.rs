@@ -3,9 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use tabula_scene::{Op, Scene};
@@ -16,6 +17,7 @@ use tokio::task::JoinHandle;
 
 use crate::error::ShellError;
 use crate::feed::{Feed, Subscription, encode};
+use crate::host::names_server;
 use crate::protocol::{Caption, ClientMessage, ServerMessage};
 
 const LINE_CAPACITY: usize = 64;
@@ -86,6 +88,10 @@ pub struct Shell {
 
 impl Shell {
     /// Starts serving on `addr`. Bind port 0 and read [`Shell::local_addr`] to get a free port.
+    ///
+    /// The server answers only requests whose `Host` is the address it is bound to, a loopback
+    /// address or `localhost`, on the bound port. Bound to a wildcard address it is therefore
+    /// not reachable under the machine's other addresses or names.
     pub async fn bind(addr: SocketAddr, config: ShellConfig) -> Result<Self, ShellError> {
         let bind_error = |source| ShellError::Bind { addr, source };
         let listener = TcpListener::bind(addr).await.map_err(bind_error)?;
@@ -100,11 +106,14 @@ impl Shell {
         };
         let (stopping, stopped) = watch::channel(false);
 
-        let router = router(Page {
-            feed: Arc::clone(&feed),
-            lines: lines_tx,
-            stopped: stopped.clone(),
-        });
+        let router = router(
+            Page {
+                feed: Arc::clone(&feed),
+                lines: lines_tx,
+                stopped: stopped.clone(),
+            },
+            local_addr,
+        );
         let server = tokio::spawn(async move {
             axum::serve(listener, router)
                 .with_graceful_shutdown(until_stopped(stopped))
@@ -189,7 +198,7 @@ struct Page {
     stopped: watch::Receiver<bool>,
 }
 
-fn router(page: Page) -> Router {
+fn router(page: Page, bound: SocketAddr) -> Router {
     let mut router = Router::new()
         .route(
             "/",
@@ -206,7 +215,32 @@ fn router(page: Page) -> Router {
             get(move || async move { document(content_type, PAGE_POLICY, body) }),
         );
     }
-    router.with_state(page)
+    router
+        .layer(middleware::from_fn_with_state(bound, refuse_other_hosts))
+        .with_state(page)
+}
+
+/// Turns away every request, to the page or to the socket, that was not addressed to this
+/// server by an address or name that can only mean this machine.
+async fn refuse_other_hosts(
+    State(bound): State<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut hosts = request.headers().get_all(header::HOST).iter();
+    let host = match (hosts.next(), hosts.next()) {
+        (Some(host), None) => host.to_str().ok(),
+        _ => None,
+    };
+    if host.is_some_and(|host| names_server(host, bound)) {
+        next.run(request).await
+    } else {
+        (
+            StatusCode::FORBIDDEN,
+            "the shell answers only to its own address, a loopback address or localhost",
+        )
+            .into_response()
+    }
 }
 
 fn document(content_type: &'static str, policy: &'static str, body: &'static str) -> Response {

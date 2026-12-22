@@ -16,14 +16,21 @@ pub enum Op {
     Close {
         id: SurfaceId,
     },
+    /// Replaces what a surface shows, whatever it showed before. Web content that is `streaming`
+    /// starts a new document to write into.
     SetContent {
         id: SurfaceId,
         content: Content,
     },
-    /// Appends to the html of a surface with [`Content::Web`], for streaming a document in.
+    /// Continues the document of a surface whose [`Content::Web`] is `streaming`.
     AppendHtml {
         id: SurfaceId,
         chunk: String,
+    },
+    /// Completes the document of a surface whose [`Content::Web`] is `streaming`. It takes no
+    /// more html afterwards.
+    FinishHtml {
+        id: SurfaceId,
     },
     SetTitle {
         id: SurfaceId,
@@ -78,4 +85,9 @@ pub enum OpError {
     DuplicateSurface(SurfaceId),
     #[error("surface `{0}` does not have web content")]
     NotWeb(SurfaceId),
+    /// The surface's document is complete, so there is nothing to append to or to finish.
+    #[error(
+        "surface `{0}` is not streaming: its document is complete and can only be replaced, with set_content"
+    )]
+    NotStreaming(SurfaceId),
 }

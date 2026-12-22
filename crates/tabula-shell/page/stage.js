@@ -2,13 +2,14 @@ import { WebSurface } from "./surface.js";
 
 /**
  * @typedef {import("./surface.js").Placement} Placement
- * @typedef {{kind: "web", html: string} | {kind: "client", app_id: string}} Content
+ * @typedef {{kind: "web", html: string, streaming?: boolean} | {kind: "client", app_id: string}} Content
  * @typedef {{id: string, title: string, content: Content, placement: Placement}} Surface
  * @typedef {{revision: number, surfaces: Surface[], focus: string | null}} Scene
  * @typedef {{op: "open", surface: Surface}
  *   | {op: "close", id: string}
  *   | {op: "set_content", id: string, content: Content}
  *   | {op: "append_html", id: string, chunk: string}
+ *   | {op: "finish_html", id: string}
  *   | {op: "set_title", id: string, title: string}
  *   | {op: "place", id: string, placement: Placement}
  *   | {op: "raise", id: string}
@@ -48,8 +49,8 @@ export class Stage {
   }
 
   /**
-   * Replaces the whole scene, keeping the frame of every surface whose document is unchanged or
-   * has only grown.
+   * Replaces the whole scene, keeping the frame of every surface whose document is unchanged, or
+   * was streaming and has only grown or been finished.
    *
    * @param {Scene} scene
    */
@@ -109,12 +110,12 @@ export class Stage {
         this.#show(this.#entry(op.id), op.content, true);
         this.#restack();
         break;
-      case "append_html": {
-        const { view } = this.#entry(op.id);
-        if (!view) throw new Error(`surface ${op.id} has no html to append to`);
-        view.append(op.chunk);
+      case "append_html":
+        this.#view(op.id).append(op.chunk);
         break;
-      }
+      case "finish_html":
+        this.#view(op.id).finish();
+        break;
       case "set_title": {
         const entry = this.#entry(op.id);
         entry.title = op.title;
@@ -165,12 +166,15 @@ export class Stage {
     if (content.kind !== "web") {
       entry.view?.remove();
       entry.view = null;
-    } else if (!entry.view) {
-      entry.view = new WebSurface(this.#root, { ...entry, html: content.html });
+      return;
+    }
+    const { html, streaming = false } = content;
+    if (!entry.view) {
+      entry.view = new WebSurface(this.#root, { ...entry, html, streaming });
     } else if (fresh) {
-      entry.view.replace(content.html);
+      entry.view.replace(html, streaming);
     } else {
-      entry.view.sync(content.html);
+      entry.view.sync(html, streaming);
     }
   }
 
@@ -182,6 +186,16 @@ export class Stage {
     const entry = this.#entries.find((candidate) => candidate.id === id);
     if (!entry) throw new Error(`no surface ${id}`);
     return entry;
+  }
+
+  /**
+   * @param {string} id
+   * @returns {WebSurface}
+   */
+  #view(id) {
+    const { view } = this.#entry(id);
+    if (!view) throw new Error(`surface ${id} has no document`);
+    return view;
   }
 
   // Frames are never reordered in the document, because moving a frame reloads it.

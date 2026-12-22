@@ -1,7 +1,7 @@
 use serde_json::json;
 use tabula_scene::{
-    Content, Layout, LayoutContent, LayoutError, LayoutSurface, Op, Patch, Placement, Region,
-    Scene, Surface, SurfaceId,
+    AppId, Content, Layout, LayoutContent, LayoutError, LayoutSurface, Op, Patch, Placement,
+    Region, Scene, Surface, SurfaceId,
 };
 
 fn id(name: &str) -> SurfaceId {
@@ -29,6 +29,7 @@ fn scene() -> Scene {
                     title: "Timer".to_owned(),
                     content: Content::Web {
                         html: "<h1>05:00</h1>".to_owned(),
+                        streaming: false,
                     },
                     placement: Placement::Fullscreen,
                 },
@@ -38,7 +39,7 @@ fn scene() -> Scene {
                     id: id("terminal"),
                     title: "Terminal".to_owned(),
                     content: Content::Client {
-                        app_id: "org.example.Terminal".to_owned(),
+                        app_id: AppId::new("org.example.Terminal").unwrap(),
                     },
                     placement: left(),
                 },
@@ -146,14 +147,23 @@ fn what_a_surface_shows_does_not_change_the_layout() {
     apply(
         &mut scene,
         vec![
-            Op::AppendHtml {
-                id: id("timer"),
-                chunk: "<p>tea</p>".to_owned(),
-            },
             Op::SetContent {
                 id: id("timer"),
                 content: Content::Web {
                     html: "<h1>04:59</h1>".to_owned(),
+                    streaming: true,
+                },
+            },
+            Op::AppendHtml {
+                id: id("timer"),
+                chunk: "<p>tea</p>".to_owned(),
+            },
+            Op::FinishHtml { id: id("timer") },
+            Op::SetContent {
+                id: id("timer"),
+                content: Content::Web {
+                    html: "<h1>04:58</h1>".to_owned(),
+                    streaming: false,
                 },
             },
             Op::SetTitle {
@@ -185,6 +195,7 @@ fn every_change_a_compositor_acts_on_changes_the_layout() {
                 title: String::new(),
                 content: Content::Web {
                     html: String::new(),
+                    streaming: false,
                 },
                 placement: Placement::Fullscreen,
             },
@@ -192,13 +203,14 @@ fn every_change_a_compositor_acts_on_changes_the_layout() {
         Op::SetContent {
             id: id("terminal"),
             content: Content::Client {
-                app_id: "org.example.Editor".to_owned(),
+                app_id: AppId::new("org.example.Editor").unwrap(),
             },
         },
         Op::SetContent {
             id: id("terminal"),
             content: Content::Web {
                 html: String::new(),
+                streaming: true,
             },
         },
     ];

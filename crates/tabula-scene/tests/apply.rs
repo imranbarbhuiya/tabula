@@ -1,31 +1,63 @@
 use tabula_scene::{
-    Content, Op, OpError, Patch, PatchError, Placement, Region, Revision, Scene, Surface, SurfaceId,
+    AppId, Content, Op, OpError, Patch, PatchError, Placement, Region, Revision, Scene, Surface,
+    SurfaceId,
 };
 
 fn id(name: &str) -> SurfaceId {
     SurfaceId::new(name).unwrap()
 }
 
-fn web(name: &str, html: &str) -> Surface {
+fn whole(html: &str) -> Content {
+    Content::Web {
+        html: html.to_owned(),
+        streaming: false,
+    }
+}
+
+fn streaming(html: &str) -> Content {
+    Content::Web {
+        html: html.to_owned(),
+        streaming: true,
+    }
+}
+
+fn surface(name: &str, content: Content) -> Surface {
     Surface {
         id: id(name),
         title: name.to_uppercase(),
-        content: Content::Web {
-            html: html.to_owned(),
-        },
+        content,
         placement: Placement::Fullscreen,
     }
 }
 
+/// A surface whose document is complete.
+fn web(name: &str, html: &str) -> Surface {
+    surface(name, whole(html))
+}
+
+/// A surface whose document is still being written.
+fn stream(name: &str, html: &str) -> Surface {
+    surface(name, streaming(html))
+}
+
 fn client(name: &str) -> Surface {
-    Surface {
-        id: id(name),
-        title: name.to_uppercase(),
-        content: Content::Client {
-            app_id: format!("org.example.{name}"),
+    surface(
+        name,
+        Content::Client {
+            app_id: AppId::new(format!("org.example.{name}")).unwrap(),
         },
-        placement: Placement::Fullscreen,
+    )
+}
+
+fn append(name: &str, chunk: &str) -> Op {
+    Op::AppendHtml {
+        id: id(name),
+        chunk: chunk.to_owned(),
     }
+}
+
+fn finish(name: &str) -> Op {
+    Op::FinishHtml { id: id(name) }
 }
 
 fn open(surface: Surface) -> Op {
@@ -52,9 +84,13 @@ fn stack(scene: &Scene) -> Vec<&str> {
         .collect()
 }
 
+fn content<'a>(scene: &'a Scene, name: &str) -> &'a Content {
+    &scene.surface(&id(name)).unwrap().content
+}
+
 fn html<'a>(scene: &'a Scene, name: &str) -> &'a str {
-    match &scene.surface(&id(name)).unwrap().content {
-        Content::Web { html } => html,
+    match content(scene, name) {
+        Content::Web { html, .. } => html,
         Content::Client { .. } => panic!("{name} is not a web surface"),
     }
 }
@@ -161,7 +197,7 @@ fn closing_another_surface_keeps_focus() {
 fn set_content_replaces_the_content_whatever_its_kind() {
     let mut scene = scene_of(vec![web("timer", "<p>old</p>")]);
     let content = Content::Client {
-        app_id: "org.example.Clock".to_owned(),
+        app_id: AppId::new("org.example.Clock").unwrap(),
     };
     apply(
         &mut scene,
@@ -182,58 +218,190 @@ fn set_content_rejects_an_unknown_id() {
         &mut scene,
         vec![Op::SetContent {
             id: id("photos"),
-            content: Content::Web {
-                html: String::new(),
-            },
+            content: whole(""),
         }],
         failed(0, OpError::UnknownSurface(id("photos"))),
     );
 }
 
 #[test]
-fn append_html_appends_to_a_web_surface() {
-    let mut scene = scene_of(vec![web("timer", "<h1>")]);
+fn append_html_continues_a_streaming_document() {
+    let mut scene = scene_of(vec![stream("timer", "<h1>")]);
+    apply(
+        &mut scene,
+        vec![append("timer", "05:00"), append("timer", "</h1>")],
+    )
+    .unwrap();
+
+    assert_eq!(content(&scene, "timer"), &streaming("<h1>05:00</h1>"));
+}
+
+#[test]
+fn finish_html_completes_a_streaming_document() {
+    let mut scene = scene_of(vec![stream("timer", "")]);
+    apply(&mut scene, vec![append("timer", "<h1>05:00</h1>")]).unwrap();
+    apply(&mut scene, vec![finish("timer")]).unwrap();
+
+    assert_eq!(content(&scene, "timer"), &whole("<h1>05:00</h1>"));
+    assert_eq!(
+        scene.surface(&id("timer")),
+        Some(&web("timer", "<h1>05:00</h1>"))
+    );
+}
+
+#[test]
+fn a_document_can_be_opened_written_and_finished_in_one_patch() {
+    let mut scene = Scene::default();
     apply(
         &mut scene,
         vec![
-            Op::AppendHtml {
-                id: id("timer"),
-                chunk: "05:00".to_owned(),
-            },
-            Op::AppendHtml {
-                id: id("timer"),
-                chunk: "</h1>".to_owned(),
-            },
+            open(stream("timer", "")),
+            append("timer", "<h1>05:00</h1>"),
+            finish("timer"),
         ],
     )
     .unwrap();
 
-    assert_eq!(html(&scene, "timer"), "<h1>05:00</h1>");
+    assert_eq!(content(&scene, "timer"), &whole("<h1>05:00</h1>"));
 }
 
 #[test]
-fn append_html_rejects_a_client_surface() {
+fn append_html_rejects_a_complete_document() {
+    let mut scene = scene_of(vec![web("timer", "<h1>05:00</h1>")]);
+    assert_rejected(
+        &mut scene,
+        vec![append("timer", "<p>")],
+        failed(0, OpError::NotStreaming(id("timer"))),
+    );
+}
+
+#[test]
+fn append_html_rejects_a_document_that_was_finished() {
+    let mut scene = scene_of(vec![stream("timer", "<h1>05:00</h1>")]);
+    apply(&mut scene, vec![finish("timer")]).unwrap();
+    assert_rejected(
+        &mut scene,
+        vec![append("timer", "<p>")],
+        failed(0, OpError::NotStreaming(id("timer"))),
+    );
+
+    let mut scene = scene_of(vec![stream("timer", "<h1>05:00</h1>")]);
+    assert_rejected(
+        &mut scene,
+        vec![finish("timer"), append("timer", "<p>")],
+        failed(1, OpError::NotStreaming(id("timer"))),
+    );
+    assert_eq!(content(&scene, "timer"), &streaming("<h1>05:00</h1>"));
+}
+
+#[test]
+fn finish_html_rejects_a_document_that_is_not_streaming() {
+    let mut scene = scene_of(vec![web("timer", "<h1>05:00</h1>"), stream("notes", "")]);
+    assert_rejected(
+        &mut scene,
+        vec![finish("timer")],
+        failed(0, OpError::NotStreaming(id("timer"))),
+    );
+    assert_rejected(
+        &mut scene,
+        vec![finish("notes"), finish("notes")],
+        failed(1, OpError::NotStreaming(id("notes"))),
+    );
+}
+
+#[test]
+fn append_html_and_finish_html_reject_a_client_surface() {
     let mut scene = scene_of(vec![client("terminal")]);
     assert_rejected(
         &mut scene,
-        vec![Op::AppendHtml {
-            id: id("terminal"),
-            chunk: "<p>".to_owned(),
-        }],
+        vec![append("terminal", "<p>")],
+        failed(0, OpError::NotWeb(id("terminal"))),
+    );
+    assert_rejected(
+        &mut scene,
+        vec![finish("terminal")],
         failed(0, OpError::NotWeb(id("terminal"))),
     );
 }
 
 #[test]
-fn append_html_rejects_an_unknown_id() {
-    let mut scene = scene_of(vec![web("timer", "")]);
+fn append_html_and_finish_html_reject_an_unknown_id() {
+    let mut scene = scene_of(vec![stream("timer", "")]);
     assert_rejected(
         &mut scene,
-        vec![Op::AppendHtml {
-            id: id("photos"),
-            chunk: "<p>".to_owned(),
-        }],
+        vec![append("photos", "<p>")],
         failed(0, OpError::UnknownSurface(id("photos"))),
+    );
+    assert_rejected(
+        &mut scene,
+        vec![finish("photos")],
+        failed(0, OpError::UnknownSurface(id("photos"))),
+    );
+}
+
+#[test]
+fn set_content_replaces_a_document_whether_complete_or_streaming() {
+    let mut scene = scene_of(vec![web("timer", "<p>old</p>"), stream("notes", "<p>half")]);
+    apply(
+        &mut scene,
+        vec![
+            Op::SetContent {
+                id: id("timer"),
+                content: streaming("<h1>"),
+            },
+            append("timer", "05:00</h1>"),
+            Op::SetContent {
+                id: id("notes"),
+                content: whole("<p>whole</p>"),
+            },
+        ],
+    )
+    .unwrap();
+
+    assert_eq!(content(&scene, "timer"), &streaming("<h1>05:00</h1>"));
+    assert_eq!(content(&scene, "notes"), &whole("<p>whole</p>"));
+    assert_rejected(
+        &mut scene,
+        vec![append("notes", "<p>")],
+        failed(0, OpError::NotStreaming(id("notes"))),
+    );
+}
+
+#[test]
+fn set_content_can_restart_a_stream_that_is_still_open() {
+    let mut scene = scene_of(vec![stream("timer", "<p>abandoned")]);
+    apply(
+        &mut scene,
+        vec![
+            Op::SetContent {
+                id: id("timer"),
+                content: streaming(""),
+            },
+            append("timer", "<h1>05:00</h1>"),
+            finish("timer"),
+        ],
+    )
+    .unwrap();
+
+    assert_eq!(content(&scene, "timer"), &whole("<h1>05:00</h1>"));
+}
+
+#[test]
+fn a_surface_that_becomes_a_client_no_longer_takes_html() {
+    let mut scene = scene_of(vec![stream("timer", "<h1>")]);
+    apply(
+        &mut scene,
+        vec![Op::SetContent {
+            id: id("timer"),
+            content: client("timer").content,
+        }],
+    )
+    .unwrap();
+
+    assert_rejected(
+        &mut scene,
+        vec![finish("timer")],
+        failed(0, OpError::NotWeb(id("timer"))),
     );
 }
 
@@ -397,11 +565,8 @@ fn later_ops_see_the_effect_of_earlier_ops() {
     apply(
         &mut scene,
         vec![
-            open(web("timer", "<h1>")),
-            Op::AppendHtml {
-                id: id("timer"),
-                chunk: "05:00</h1>".to_owned(),
-            },
+            open(stream("timer", "<h1>")),
+            append("timer", "05:00</h1>"),
             Op::Focus {
                 id: Some(id("timer")),
             },
@@ -415,7 +580,7 @@ fn later_ops_see_the_effect_of_earlier_ops() {
 
 #[test]
 fn a_failing_op_leaves_the_earlier_ops_of_its_patch_unapplied() {
-    let mut scene = scene_of(vec![web("photos", "<p>"), web("timer", "")]);
+    let mut scene = scene_of(vec![stream("photos", "<p>"), web("timer", "")]);
     apply(
         &mut scene,
         vec![Op::Focus {
@@ -428,10 +593,8 @@ fn a_failing_op_leaves_the_earlier_ops_of_its_patch_unapplied() {
         &mut scene,
         vec![
             open(web("notes", "")),
-            Op::AppendHtml {
-                id: id("photos"),
-                chunk: "more".to_owned(),
-            },
+            append("photos", "more"),
+            finish("photos"),
             Op::SetTitle {
                 id: id("timer"),
                 title: "Tea timer".to_owned(),
@@ -440,12 +603,12 @@ fn a_failing_op_leaves_the_earlier_ops_of_its_patch_unapplied() {
             Op::Close { id: id("photos") },
             Op::Close { id: id("missing") },
         ],
-        failed(5, OpError::UnknownSurface(id("missing"))),
+        failed(6, OpError::UnknownSurface(id("missing"))),
     );
 
     assert_eq!(scene.revision(), Revision(2));
     assert_eq!(stack(&scene), ["photos", "timer"]);
-    assert_eq!(html(&scene, "photos"), "<p>");
+    assert_eq!(content(&scene, "photos"), &streaming("<p>"));
     assert_eq!(scene.focus(), Some(&id("photos")));
 }
 
@@ -472,7 +635,7 @@ fn a_stale_base_is_rejected_whether_behind_or_ahead() {
 
 #[test]
 fn the_second_of_two_writers_on_the_same_base_is_told_it_lost() {
-    let mut scene = scene_of(vec![web("timer", "")]);
+    let mut scene = scene_of(vec![stream("timer", "")]);
     let base = scene.revision();
     let fast = Patch {
         base,
@@ -483,10 +646,7 @@ fn the_second_of_two_writers_on_the_same_base_is_told_it_lost() {
     };
     let slow = Patch {
         base,
-        ops: vec![Op::AppendHtml {
-            id: id("timer"),
-            chunk: "<h1>05:00</h1>".to_owned(),
-        }],
+        ops: vec![append("timer", "<h1>05:00</h1>")],
     };
 
     assert_eq!(scene.apply(&fast), Ok(Revision(2)));
@@ -529,13 +689,7 @@ fn errors_say_which_op_failed_and_why() {
     let mut scene = scene_of(vec![client("terminal")]);
     let error = apply(
         &mut scene,
-        vec![
-            Op::Raise { id: id("terminal") },
-            Op::AppendHtml {
-                id: id("terminal"),
-                chunk: "<p>".to_owned(),
-            },
-        ],
+        vec![Op::Raise { id: id("terminal") }, append("terminal", "<p>")],
     )
     .unwrap_err();
 
@@ -543,6 +697,15 @@ fn errors_say_which_op_failed_and_why() {
         error.to_string(),
         "op at index 1 failed: surface `terminal` does not have web content"
     );
+
+    let mut scene = scene_of(vec![web("timer", "<h1>05:00</h1>")]);
+    for op in [append("timer", "<p>"), finish("timer")] {
+        assert_eq!(
+            apply(&mut scene, vec![op]).unwrap_err().to_string(),
+            "op at index 0 failed: surface `timer` is not streaming: its document is complete \
+             and can only be replaced, with set_content"
+        );
+    }
     assert_eq!(
         PatchError::Stale {
             expected: Revision(5),

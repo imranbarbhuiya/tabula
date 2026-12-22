@@ -14,8 +14,21 @@ fn timer() -> Surface {
         title: "Timer".to_owned(),
         content: Content::Web {
             html: "<h1>05:00</h1>".to_owned(),
+            streaming: false,
         },
         placement: Placement::Region(Region::new(0.6, 0.0, 0.4, 1.0).unwrap()),
+    }
+}
+
+fn guide() -> Surface {
+    Surface {
+        id: id("guide"),
+        title: "Guide".to_owned(),
+        content: Content::Web {
+            html: "<h1>Tea</h1><p>Boil".to_owned(),
+            streaming: true,
+        },
+        placement: Placement::Fullscreen,
     }
 }
 
@@ -50,6 +63,7 @@ fn a_scene_message_round_trips_through_its_pinned_json_form() {
             base: Revision(0),
             ops: vec![
                 Op::Open { surface: timer() },
+                Op::Open { surface: guide() },
                 Op::Focus {
                     id: Some(id("timer")),
                 },
@@ -80,6 +94,18 @@ fn a_scene_message_round_trips_through_its_pinned_json_form() {
           "w": 0.4,
           "h": 1.0
         }
+      },
+      {
+        "id": "guide",
+        "title": "Guide",
+        "content": {
+          "kind": "web",
+          "html": "<h1>Tea</h1><p>Boil",
+          "streaming": true
+        },
+        "placement": {
+          "kind": "fullscreen"
+        }
       }
     ],
     "focus": "timer"
@@ -94,11 +120,13 @@ fn an_ops_message_round_trips_through_its_pinned_json_form() {
         &ServerMessage::Ops {
             revision: Revision(7),
             ops: Cow::Owned(vec![
+                Op::Open { surface: guide() },
                 Op::AppendHtml {
-                    id: id("timer"),
-                    chunk: "<p>steep".to_owned(),
+                    id: id("guide"),
+                    chunk: " the water.</p>".to_owned(),
                 },
-                Op::Raise { id: id("timer") },
+                Op::FinishHtml { id: id("guide") },
+                Op::Raise { id: id("guide") },
             ]),
         },
         r#"{
@@ -106,13 +134,32 @@ fn an_ops_message_round_trips_through_its_pinned_json_form() {
   "revision": 7,
   "ops": [
     {
+      "op": "open",
+      "surface": {
+        "id": "guide",
+        "title": "Guide",
+        "content": {
+          "kind": "web",
+          "html": "<h1>Tea</h1><p>Boil",
+          "streaming": true
+        },
+        "placement": {
+          "kind": "fullscreen"
+        }
+      }
+    },
+    {
       "op": "append_html",
-      "id": "timer",
-      "chunk": "<p>steep"
+      "id": "guide",
+      "chunk": " the water.</p>"
+    },
+    {
+      "op": "finish_html",
+      "id": "guide"
     },
     {
       "op": "raise",
-      "id": "timer"
+      "id": "guide"
     }
   ]
 }"#,

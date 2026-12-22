@@ -1,7 +1,7 @@
 use serde_json::json;
 use tabula_scene::{
-    Content, EmptySurfaceId, Op, Patch, Placement, Region, RegionError, Revision, Scene, Surface,
-    SurfaceId,
+    AppId, Content, EmptyAppId, EmptySurfaceId, Op, Patch, Placement, Region, RegionError,
+    Revision, Scene, Surface, SurfaceId,
 };
 
 fn id(name: &str) -> SurfaceId {
@@ -52,13 +52,18 @@ const PATCH_JSON: &str = r#"{
       "id": "timer",
       "content": {
         "kind": "web",
-        "html": "<h1>"
+        "html": "<h1>",
+        "streaming": true
       }
     },
     {
       "op": "append_html",
       "id": "timer",
       "chunk": "04:59</h1>"
+    },
+    {
+      "op": "finish_html",
+      "id": "timer"
     },
     {
       "op": "set_title",
@@ -105,6 +110,7 @@ fn pinned_patch() -> Patch {
                     title: "Timer".to_owned(),
                     content: Content::Web {
                         html: "<h1>05:00</h1>".to_owned(),
+                        streaming: false,
                     },
                     placement: Placement::Region(Region::new(0.6, 0.0, 0.4, 1.0).unwrap()),
                 },
@@ -114,7 +120,7 @@ fn pinned_patch() -> Patch {
                     id: id("terminal"),
                     title: "Terminal".to_owned(),
                     content: Content::Client {
-                        app_id: "org.example.Terminal".to_owned(),
+                        app_id: AppId::new("org.example.Terminal").unwrap(),
                     },
                     placement: Placement::Fullscreen,
                 },
@@ -123,12 +129,14 @@ fn pinned_patch() -> Patch {
                 id: id("timer"),
                 content: Content::Web {
                     html: "<h1>".to_owned(),
+                    streaming: true,
                 },
             },
             Op::AppendHtml {
                 id: id("timer"),
                 chunk: "04:59</h1>".to_owned(),
             },
+            Op::FinishHtml { id: id("timer") },
             Op::SetTitle {
                 id: id("timer"),
                 title: "Tea timer".to_owned(),
@@ -190,6 +198,123 @@ fn a_scene_round_trips_through_its_pinned_json_form() {
 }
 
 #[test]
+fn a_scene_with_an_unfinished_document_round_trips_through_its_pinned_json_form() {
+    const SCENE_JSON: &str = r#"{
+  "revision": 2,
+  "surfaces": [
+    {
+      "id": "guide",
+      "title": "Guide",
+      "content": {
+        "kind": "web",
+        "html": "<h1>Tea</h1><p>Boil",
+        "streaming": true
+      },
+      "placement": {
+        "kind": "fullscreen"
+      }
+    }
+  ],
+  "focus": null
+}"#;
+
+    let mut applied = Scene::default();
+    applied
+        .apply(&Patch {
+            base: Revision(0),
+            ops: vec![Op::Open {
+                surface: Surface {
+                    id: id("guide"),
+                    title: "Guide".to_owned(),
+                    content: Content::Web {
+                        html: String::new(),
+                        streaming: true,
+                    },
+                    placement: Placement::Fullscreen,
+                },
+            }],
+        })
+        .unwrap();
+    applied
+        .apply(&Patch {
+            base: Revision(1),
+            ops: vec![Op::AppendHtml {
+                id: id("guide"),
+                chunk: "<h1>Tea</h1><p>Boil".to_owned(),
+            }],
+        })
+        .unwrap();
+
+    let parsed: Scene = serde_json::from_str(SCENE_JSON).unwrap();
+    assert_eq!(parsed, applied);
+    assert_eq!(serde_json::to_string_pretty(&applied).unwrap(), SCENE_JSON);
+}
+
+#[test]
+fn web_content_leaves_streaming_out_of_json_unless_it_is_true() {
+    let whole = Content::Web {
+        html: "<h1>05:00</h1>".to_owned(),
+        streaming: false,
+    };
+    let started = Content::Web {
+        html: String::new(),
+        streaming: true,
+    };
+
+    assert_eq!(
+        serde_json::to_string(&whole).unwrap(),
+        r#"{"kind":"web","html":"<h1>05:00</h1>"}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&started).unwrap(),
+        r#"{"kind":"web","html":"","streaming":true}"#
+    );
+
+    assert_eq!(
+        serde_json::from_value::<Content>(json!({"kind": "web", "html": "<h1>05:00</h1>"}))
+            .unwrap(),
+        whole
+    );
+    assert_eq!(
+        serde_json::from_value::<Content>(
+            json!({"kind": "web", "html": "<h1>05:00</h1>", "streaming": false})
+        )
+        .unwrap(),
+        whole
+    );
+    assert_eq!(
+        serde_json::from_value::<Content>(json!({"kind": "web", "html": "", "streaming": true}))
+            .unwrap(),
+        started
+    );
+    assert!(
+        error_of::<Content>(json!({"kind": "web", "html": "", "streaming": "yes"}))
+            .contains("invalid type")
+    );
+    assert!(
+        error_of::<Content>(json!({"kind": "web", "streaming": true})).contains("missing field")
+    );
+}
+
+#[test]
+fn finish_html_round_trips_through_its_pinned_json_form() {
+    let op = Op::FinishHtml { id: id("guide") };
+    assert_eq!(
+        serde_json::to_string(&op).unwrap(),
+        r#"{"op":"finish_html","id":"guide"}"#
+    );
+    assert_eq!(
+        serde_json::from_value::<Op>(json!({"op": "finish_html", "id": "guide"})).unwrap(),
+        op
+    );
+    assert!(error_of::<Op>(json!({"op": "finish_html"})).contains("missing field"));
+    assert!(
+        error_of::<Op>(json!({"op": "finish_html", "id": "guide", "chunk": ""}))
+            .contains("unknown field")
+    );
+}
+
+#[test]
 fn a_scene_keeps_its_focus_through_json() {
     let mut scene = Scene::default();
     scene
@@ -202,6 +327,7 @@ fn a_scene_keeps_its_focus_through_json() {
                         title: String::new(),
                         content: Content::Web {
                             html: String::new(),
+                            streaming: false,
                         },
                         placement: Placement::Fullscreen,
                     },
@@ -234,6 +360,55 @@ fn surface_id_must_not_be_empty() {
     );
     assert!(
         error_of::<Op>(json!({"op": "close", "id": ""})).contains("surface id must not be empty")
+    );
+}
+
+#[test]
+fn app_id_must_not_be_empty() {
+    assert_eq!(AppId::new(""), Err(EmptyAppId));
+    assert_eq!(AppId::new("foot").unwrap().as_str(), "foot");
+    assert_eq!(
+        AppId::new("org.example.Terminal").unwrap().to_string(),
+        "org.example.Terminal"
+    );
+
+    let client = Content::Client {
+        app_id: AppId::new("foot").unwrap(),
+    };
+    assert_eq!(
+        serde_json::to_string(&client).unwrap(),
+        r#"{"kind":"client","app_id":"foot"}"#
+    );
+    assert_eq!(
+        serde_json::from_value::<Content>(json!({"kind": "client", "app_id": "foot"})).unwrap(),
+        client
+    );
+
+    assert_eq!(error_of::<AppId>(json!("")), "app id must not be empty");
+    assert!(
+        error_of::<Content>(json!({"kind": "client", "app_id": ""}))
+            .contains("app id must not be empty")
+    );
+    assert!(
+        error_of::<Op>(json!({
+            "op": "set_content",
+            "id": "terminal",
+            "content": {"kind": "client", "app_id": ""}
+        }))
+        .contains("app id must not be empty")
+    );
+    assert!(
+        error_of::<Scene>(json!({
+            "revision": 1,
+            "surfaces": [{
+                "id": "terminal",
+                "title": "Terminal",
+                "content": {"kind": "client", "app_id": ""},
+                "placement": {"kind": "fullscreen"}
+            }],
+            "focus": null
+        }))
+        .contains("app id must not be empty")
     );
 }
 
@@ -364,6 +539,10 @@ fn content_rejects_fields_that_do_not_belong_to_its_kind() {
             .contains("unknown field")
     );
     assert!(error_of::<Content>(json!({"kind": "client", "html": ""})).contains("unknown field"));
+    assert!(
+        error_of::<Content>(json!({"kind": "client", "app_id": "x", "streaming": true}))
+            .contains("unknown field")
+    );
     assert!(error_of::<Content>(json!({"kind": "image", "url": ""})).contains("unknown variant"));
 }
 

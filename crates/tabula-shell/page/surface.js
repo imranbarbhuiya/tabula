@@ -8,15 +8,9 @@
  * @typedef {object} Frame
  * @property {HTMLIFrameElement} element
  * @property {MessagePort} port Carries html into the frame.
- * @property {boolean} finished Whether the document has been closed, so it takes no more html.
- * @property {number} settling The timer that will finish the document.
+ * @property {string} html Everything written to the document so far.
+ * @property {boolean} streaming Whether the document is still open, so it takes more html.
  */
-
-/**
- * A document that has received nothing for this long is taken to be complete and is closed, so
- * that its deferred scripts run and its load events fire.
- */
-const SETTLE_MS = 1000;
 
 /** A web surface: a box on the stage that shows one model-written document. */
 export class WebSurface {
@@ -24,22 +18,23 @@ export class WebSurface {
   #live;
   /** @type {Frame} */
   #shown;
-  #html = "";
+  #id;
   #title;
 
   /**
    * @param {HTMLElement} stage
-   * @param {{id: string, title: string, html: string, placement: Placement}} surface
+   * @param {{id: string, title: string, html: string, streaming: boolean, placement: Placement}} surface
    */
-  constructor(stage, { id, title, html, placement }) {
+  constructor(stage, { id, title, html, streaming, placement }) {
     this.box = document.createElement("div");
     this.box.className = "surface";
     this.box.dataset.surface = id;
+    this.#id = id;
     this.#title = title;
     this.place(placement);
     stage.append(this.box);
 
-    this.#live = this.#shown = this.#load(html);
+    this.#live = this.#shown = this.#load(html, streaming);
   }
 
   /** @param {Placement} placement */
@@ -65,19 +60,26 @@ export class WebSurface {
   }
 
   /**
-   * Continues the document. The frame parses the chunk as part of the same stream, so the
-   * document grows in place.
+   * Continues the streaming document. The frame parses the chunk as part of the same stream, so
+   * the document grows in place. Throws when the document is complete.
    *
    * @param {string} chunk
    */
   append(chunk) {
+    const frame = this.#streaming();
     if (chunk === "") return;
-    if (this.#live.finished) {
-      this.replace(this.#html + chunk);
-      return;
-    }
-    this.#html += chunk;
-    this.#write(this.#live, chunk);
+    frame.html += chunk;
+    frame.port.postMessage(chunk);
+  }
+
+  /**
+   * Completes the streaming document: the frame closes it, so its load events fire and its
+   * module scripts run. Throws when the document is already complete.
+   */
+  finish() {
+    const frame = this.#streaming();
+    frame.streaming = false;
+    frame.port.postMessage(null);
   }
 
   /**
@@ -85,22 +87,30 @@ export class WebSurface {
    * The old frame stays visible until the new one has painted.
    *
    * @param {string} html
+   * @param {boolean} streaming Whether more of the document is to come.
    */
-  replace(html) {
+  replace(html, streaming) {
     if (this.#live !== this.#shown) discard(this.#live);
-    this.#live = this.#load(html);
+    this.#live = this.#load(html, streaming);
     this.#live.element.classList.add("incoming");
   }
 
   /**
-   * Brings the surface to `html` with the least disturbance.
+   * Brings the surface to the document of a whole scene with the least disturbance: a streaming
+   * document that has only grown, or has been finished, carries on in its frame.
    *
    * @param {string} html
+   * @param {boolean} streaming
    */
-  sync(html) {
-    if (html === this.#html) return;
-    if (html.startsWith(this.#html)) this.append(html.slice(this.#html.length));
-    else this.replace(html);
+  sync(html, streaming) {
+    const live = this.#live;
+    if (html === live.html && streaming === live.streaming) return;
+    if (!live.streaming || !html.startsWith(live.html)) {
+      this.replace(html, streaming);
+      return;
+    }
+    this.append(html.slice(live.html.length));
+    if (!streaming) this.finish();
   }
 
   focus() {
@@ -113,11 +123,20 @@ export class WebSurface {
     this.box.remove();
   }
 
+  /** @returns {Frame} The frame of the document being written. */
+  #streaming() {
+    if (!this.#live.streaming) {
+      throw new Error(`the document of surface ${this.#id} is complete and takes no more html`);
+    }
+    return this.#live;
+  }
+
   /**
    * @param {string} html
+   * @param {boolean} streaming
    * @returns {Frame}
    */
-  #load(html) {
+  #load(html, streaming) {
     const element = document.createElement("iframe");
     element.setAttribute("sandbox", "allow-scripts");
     element.title = this.#title;
@@ -125,31 +144,17 @@ export class WebSurface {
 
     const { port1, port2 } = new MessageChannel();
     /** @type {Frame} */
-    const frame = { element, port: port1, finished: false, settling: 0 };
+    const frame = { element, port: port1, html, streaming };
     // The frame's origin is opaque, so no narrower target than "*" would deliver the port.
     element.addEventListener("load", () => element.contentWindow?.postMessage(null, "*", [port2]), {
       once: true,
     });
     port1.onmessage = () => this.#reveal(frame);
 
-    this.#html = html;
     this.box.append(element);
-    this.#write(frame, html);
+    port1.postMessage(html);
+    if (!streaming) port1.postMessage(null);
     return frame;
-  }
-
-  /**
-   * @param {Frame} frame
-   * @param {string} html
-   */
-  #write(frame, html) {
-    frame.port.postMessage(html);
-    if (html === "") return;
-    clearTimeout(frame.settling);
-    frame.settling = setTimeout(() => {
-      frame.finished = true;
-      frame.port.postMessage(null);
-    }, SETTLE_MS);
   }
 
   /** @param {Frame} frame A frame that has painted its first html. */
@@ -165,7 +170,6 @@ export class WebSurface {
 
 /** @param {Frame} frame */
 function discard(frame) {
-  clearTimeout(frame.settling);
   frame.port.close();
   frame.element.remove();
 }

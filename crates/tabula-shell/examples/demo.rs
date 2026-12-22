@@ -12,11 +12,14 @@ use std::error::Error;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use tabula_scene::{Content, Op, Patch, Placement, Region, Scene, Surface, SurfaceId};
+use tabula_scene::{
+    AppId, Content, Op, Patch, PatchError, Placement, Region, Scene, Surface, SurfaceId,
+};
 use tabula_shell::{Caption, Shell, ShellConfig, ShellHandle, Speaker};
 use tokio::time::sleep;
 
-const GUIDE: &str = r#"<!doctype html>
+/// The guide as far as it is written before the writer stops to think.
+const GUIDE_OPENING: &str = r#"<!doctype html>
 <html lang="en">
 <head>
 <title>A pot of tea</title>
@@ -35,17 +38,29 @@ const GUIDE: &str = r#"<!doctype html>
 <main>
 <h1>A pot of tea</h1>
 <p id="status">Still writing&hellip;</p>
+<script>
+  const finished = [];
+  const note = (what) => {
+    finished.push(what);
+    document.body.dataset.finished = finished.join(", ");
+    document.getElementById("status").textContent = `Complete: ${finished.join(", ")}.`;
+  };
+  document.addEventListener("DOMContentLoaded", () => note("DOMContentLoaded"));
+  addEventListener("load", () => note("load"));
+</script>
 <p class="lede">Five unhurried minutes, start to finish. This page is being written while you read it.</p>
 <ol>
   <li>Boil fresh water.</li>
   <li>Warm the pot, then pour that water away.</li>
-  <li>Add a teaspoon of leaves for each cup, and one for the pot.</li>
+"#;
+
+const GUIDE_REST: &str = r#"  <li>Add a teaspoon of leaves for each cup, and one for the pot.</li>
   <li>Pour the water over the leaves and put the lid on.</li>
   <li>Wait five minutes, then pour through a strainer.</li>
 </ol>
 </main>
 <script type="module">
-  document.getElementById("status").textContent = "The whole page has arrived.";
+  note("module script");
 </script>
 </body>
 </html>
@@ -65,6 +80,10 @@ const TIMER: &str = r#"<!doctype html>
 <div id="clock">05:00</div>
 <div id="probe">checking isolation&hellip;</div>
 <script>
+  addEventListener("load", () => {
+    document.body.dataset.loaded = String(Math.round(performance.now()));
+  });
+
   const clock = document.getElementById("clock");
   let remaining = 300;
   let ticks = 0;
@@ -118,7 +137,8 @@ const SUMMARY: &str = r#"<!doctype html>
 <p id="loaded">waiting for the page to finish loading&hellip;</p>
 <script>
   addEventListener("DOMContentLoaded", () => {
-    document.getElementById("loaded").textContent = "This document replaced the guide in one step.";
+    document.body.dataset.loaded = String(Math.round(performance.now()));
+    document.getElementById("loaded").textContent = "This page has finished loading.";
   });
 </script>
 "#;
@@ -135,7 +155,7 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn apply(&mut self, ops: Vec<Op>) -> Result<(), Box<dyn Error>> {
+    fn apply(&mut self, ops: Vec<Op>) -> Result<(), PatchError> {
         let patch = Patch {
             base: self.scene.revision(),
             ops,
@@ -158,7 +178,8 @@ impl Runtime {
         }
     }
 
-    async fn stream(&mut self, id: &SurfaceId, html: &str) -> Result<(), Box<dyn Error>> {
+    /// Writes `html` to a streaming document a few characters at a time.
+    async fn stream(&mut self, id: &SurfaceId, html: &str) -> Result<(), PatchError> {
         let chars: Vec<char> = html.chars().collect();
         for chunk in chars.chunks(STREAM_CHUNK_CHARS) {
             self.apply(vec![Op::AppendHtml {
@@ -171,9 +192,19 @@ impl Runtime {
     }
 }
 
+/// A document given whole.
 fn web(html: &str) -> Content {
     Content::Web {
         html: html.to_owned(),
+        streaming: false,
+    }
+}
+
+/// The start of a document that is written piece by piece and then finished.
+fn streaming(html: &str) -> Content {
+    Content::Web {
+        html: html.to_owned(),
+        streaming: true,
     }
 }
 
@@ -220,12 +251,19 @@ async fn play(runtime: &mut Runtime, cycle: u32) -> Result<(), Box<dyn Error>> {
         surface: Surface {
             id: guide.clone(),
             title: "Guide".to_owned(),
-            content: web(""),
+            content: streaming(""),
             placement: Placement::Fullscreen,
         },
     }])?;
-    runtime.stream(&guide, GUIDE).await?;
+    runtime.stream(&guide, GUIDE_OPENING).await?;
+    step("pausing mid-document");
+    pause(3000).await;
+    step("continuing the guide");
+    runtime.stream(&guide, GUIDE_REST).await?;
     step("guide streamed");
+    pause(2500).await;
+    step("finishing the guide");
+    runtime.apply(vec![Op::FinishHtml { id: guide.clone() }])?;
     pause(2500).await;
 
     runtime
@@ -285,7 +323,7 @@ async fn play(runtime: &mut Runtime, cycle: u32) -> Result<(), Box<dyn Error>> {
                 id: terminal.clone(),
                 title: "Terminal".to_owned(),
                 content: Content::Client {
-                    app_id: "org.example.Terminal".to_owned(),
+                    app_id: AppId::new("org.example.Terminal")?,
                 },
                 placement: region(0.5, 0.5, 0.5, 0.5)?,
             },
@@ -302,11 +340,30 @@ async fn play(runtime: &mut Runtime, cycle: u32) -> Result<(), Box<dyn Error>> {
         content: web(SUMMARY),
     }])?;
     pause(3000).await;
+
     step("appending to the finished guide");
-    runtime.apply(vec![Op::AppendHtml {
+    let afterthought = Op::AppendHtml {
         id: guide.clone(),
         chunk: AFTERTHOUGHT.to_owned(),
+    };
+    match runtime.apply(vec![afterthought.clone()]) {
+        Err(refusal) => step(&format!("refused: {refusal}")),
+        Ok(()) => return Err("a complete document took more html".into()),
+    }
+    pause(2500).await;
+
+    runtime.say(Speaker::Model, "One more thing.").await;
+    step("writing the guide again as a stream");
+    runtime.apply(vec![Op::SetContent {
+        id: guide.clone(),
+        content: streaming(SUMMARY),
     }])?;
+    pause(3000).await;
+    step("adding the afterthought");
+    runtime.apply(vec![afterthought])?;
+    pause(2500).await;
+    step("finishing the guide again");
+    runtime.apply(vec![Op::FinishHtml { id: guide.clone() }])?;
     pause(2500).await;
 
     step("closing the client surface");

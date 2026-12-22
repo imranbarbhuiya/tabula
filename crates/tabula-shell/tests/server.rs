@@ -2,7 +2,9 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use tabula_scene::{Content, Op, Patch, Placement, Region, Revision, Scene, Surface, SurfaceId};
+use tabula_scene::{
+    Content, Op, OpError, Patch, PatchError, Placement, Region, Revision, Scene, Surface, SurfaceId,
+};
 use tabula_shell::{Caption, ServerMessage, Shell, ShellConfig, ShellHandle, Speaker};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -18,14 +20,32 @@ fn id(name: &str) -> SurfaceId {
     SurfaceId::new(name).unwrap()
 }
 
-fn web_surface(name: &str, html: &str) -> Surface {
+fn surface(name: &str, html: &str, streaming: bool) -> Surface {
     Surface {
         id: id(name),
         title: name.to_owned(),
         content: Content::Web {
             html: html.to_owned(),
+            streaming,
         },
         placement: Placement::Fullscreen,
+    }
+}
+
+/// A surface whose document is complete.
+fn web_surface(name: &str, html: &str) -> Surface {
+    surface(name, html, false)
+}
+
+/// A surface whose document is still being written.
+fn streaming_surface(name: &str, html: &str) -> Surface {
+    surface(name, html, true)
+}
+
+fn append(name: &str, chunk: &str) -> Op {
+    Op::AppendHtml {
+        id: id(name),
+        chunk: chunk.to_owned(),
     }
 }
 
@@ -150,8 +170,18 @@ async fn read(socket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> Server
 
 /// The status line, headers and body of a plain HTTP response.
 async fn get(addr: SocketAddr, path: &str) -> (String, String, String) {
+    request(addr, path, &format!("Host: {addr}\r\n")).await
+}
+
+/// The status line of the response to a request that names the server as `host`.
+async fn status_as(addr: SocketAddr, host: &str, path: &str) -> String {
+    request(addr, path, &format!("Host: {host}\r\n")).await.0
+}
+
+/// Sends a request to `addr` with `host_lines` as its `Host` headers, however many those are.
+async fn request(addr: SocketAddr, path: &str, host_lines: &str) -> (String, String, String) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let request = format!("GET {path} HTTP/1.1\r\n{host_lines}Connection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut response = String::new();
     timeout(PATIENCE, stream.read_to_string(&mut response))
@@ -168,10 +198,15 @@ async fn get(addr: SocketAddr, path: &str) -> (String, String, String) {
 }
 
 async fn handshake_status(addr: SocketAddr, origin: &str) -> Result<(), u16> {
+    handshake_status_as(addr, &addr.to_string(), origin).await
+}
+
+/// Opens a socket to `addr` the way a browser would for a page it loaded from `host`.
+async fn handshake_status_as(addr: SocketAddr, host: &str, origin: &str) -> Result<(), u16> {
     let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
-    request
-        .headers_mut()
-        .insert("origin", origin.parse().unwrap());
+    let headers = request.headers_mut();
+    headers.insert("host", host.parse().unwrap());
+    headers.insert("origin", origin.parse().unwrap());
     match connect_async(request).await {
         Ok(_) => Ok(()),
         Err(SocketError::Http(response)) => Err(response.status().as_u16()),
@@ -217,15 +252,13 @@ async fn ops_reach_every_connected_page_without_the_scene_being_resent() {
     let mut second = Page::connect(shell.local_addr()).await;
 
     runtime.apply(vec![Op::Open {
-        surface: web_surface("notes", ""),
+        surface: streaming_surface("notes", ""),
     }]);
     for chunk in ["<h1>Tea", "</h1><p>Boil", " the water.</p>"] {
-        runtime.apply(vec![Op::AppendHtml {
-            id: id("notes"),
-            chunk: chunk.to_owned(),
-        }]);
+        runtime.apply(vec![append("notes", chunk)]);
     }
     runtime.apply(vec![
+        Op::FinishHtml { id: id("notes") },
         Op::Place {
             id: id("notes"),
             placement: Placement::Region(Region::new(0.5, 0.0, 0.5, 1.0).unwrap()),
@@ -241,6 +274,75 @@ async fn ops_reach_every_connected_page_without_the_scene_being_resent() {
         assert_eq!(page.scene, runtime.scene);
         assert_eq!(page.scenes_received, 1);
     }
+    assert_eq!(
+        runtime.scene.surface(&id("notes")).unwrap().content,
+        web_surface("notes", "<h1>Tea</h1><p>Boil the water.</p>").content
+    );
+}
+
+#[tokio::test]
+async fn a_page_that_connects_mid_stream_starts_from_the_unfinished_document() {
+    let shell = shell(false).await;
+    let mut runtime = Runtime::new(&shell);
+    runtime.apply_unreported(vec![
+        Op::Open {
+            surface: streaming_surface("notes", ""),
+        },
+        append("notes", "<h1>Tea</h1><p>Boil"),
+    ]);
+    shell.handle.set_scene(&runtime.scene);
+
+    let mut page = Page::connect(shell.local_addr()).await;
+    assert_eq!(
+        page.scene.surface(&id("notes")),
+        Some(&streaming_surface("notes", "<h1>Tea</h1><p>Boil"))
+    );
+
+    runtime.apply(vec![append("notes", " the water.</p>")]);
+    runtime.apply(vec![Op::FinishHtml { id: id("notes") }]);
+    page.reach(runtime.scene.revision()).await;
+    assert_eq!(page.scene, runtime.scene);
+    assert_eq!(
+        page.scene.surface(&id("notes")),
+        Some(&web_surface("notes", "<h1>Tea</h1><p>Boil the water.</p>"))
+    );
+    assert_eq!(page.scenes_received, 1);
+}
+
+#[tokio::test]
+async fn html_the_scene_refuses_never_reaches_a_page() {
+    let shell = shell(false).await;
+    let mut runtime = Runtime::new(&shell);
+    let mut page = Page::connect(shell.local_addr()).await;
+
+    runtime.apply(vec![
+        Op::Open {
+            surface: streaming_surface("notes", "<p>one</p>"),
+        },
+        Op::FinishHtml { id: id("notes") },
+    ]);
+    let late = Patch {
+        base: runtime.scene.revision(),
+        ops: vec![append("notes", "<p>two</p>")],
+    };
+    assert_eq!(
+        runtime.scene.apply(&late),
+        Err(PatchError::Op {
+            index: 0,
+            error: OpError::NotStreaming(id("notes")),
+        })
+    );
+    runtime.apply(vec![Op::SetTitle {
+        id: id("notes"),
+        title: "Notes".to_owned(),
+    }]);
+
+    page.reach(runtime.scene.revision()).await;
+    assert_eq!(page.scene, runtime.scene);
+    assert_eq!(
+        page.scene.surface(&id("notes")).unwrap().content,
+        web_surface("notes", "<p>one</p>").content
+    );
 }
 
 #[tokio::test]
@@ -250,15 +352,12 @@ async fn a_page_that_reconnects_gets_the_latest_scene() {
 
     let mut page = Page::connect(shell.local_addr()).await;
     runtime.apply(vec![Op::Open {
-        surface: web_surface("notes", "<p>one</p>"),
+        surface: streaming_surface("notes", "<p>one</p>"),
     }]);
     page.reach(runtime.scene.revision()).await;
     drop(page);
 
-    runtime.apply(vec![Op::AppendHtml {
-        id: id("notes"),
-        chunk: "<p>two</p>".to_owned(),
-    }]);
+    runtime.apply(vec![append("notes", "<p>two</p>")]);
     runtime.apply(vec![Op::Open {
         surface: web_surface("timer", "<h1>05:00</h1>"),
     }]);
@@ -273,14 +372,11 @@ async fn a_long_stream_is_folded_into_the_scene_a_new_page_starts_from() {
     let shell = shell(false).await;
     let mut runtime = Runtime::new(&shell);
     runtime.apply(vec![Op::Open {
-        surface: web_surface("notes", ""),
+        surface: streaming_surface("notes", ""),
     }]);
     let chunk = "<p>".to_owned() + &"steep ".repeat(160) + "</p>";
     for _ in 0..300 {
-        runtime.apply(vec![Op::AppendHtml {
-            id: id("notes"),
-            chunk: chunk.clone(),
-        }]);
+        runtime.apply(vec![append("notes", &chunk)]);
     }
 
     let mut page = Page::connect(shell.local_addr()).await;
@@ -289,8 +385,20 @@ async fn a_long_stream_is_folded_into_the_scene_a_new_page_starts_from() {
         started_at > Revision(100),
         "a new page should not replay the whole stream, but it started at revision {started_at}"
     );
+    let Content::Web { html, streaming } = &page.scene.surface(&id("notes")).unwrap().content
+    else {
+        panic!("notes is a web surface");
+    };
+    assert!(*streaming, "the document is not finished yet");
+    assert!(html.starts_with(&chunk));
+
+    runtime.apply(vec![Op::FinishHtml { id: id("notes") }]);
     page.reach(runtime.scene.revision()).await;
     assert_eq!(page.scene, runtime.scene);
+    assert_eq!(
+        page.scene.surface(&id("notes")),
+        Some(&web_surface("notes", &chunk.repeat(300)))
+    );
 }
 
 #[tokio::test]
@@ -300,15 +408,12 @@ async fn a_page_that_falls_behind_is_started_again_from_a_scene() {
     let mut page = Page::connect(shell.local_addr()).await;
 
     runtime.apply(vec![Op::Open {
-        surface: web_surface("notes", ""),
+        surface: streaming_surface("notes", ""),
     }]);
     // Nothing yields here, so the page's connection cannot drain any of these as they are
     // published, and there are more than it is allowed to fall behind by.
     for _ in 0..3000 {
-        runtime.apply(vec![Op::AppendHtml {
-            id: id("notes"),
-            chunk: "<i>.</i>".to_owned(),
-        }]);
+        runtime.apply(vec![append("notes", "<i>.</i>")]);
     }
 
     page.reach(runtime.scene.revision()).await;
@@ -439,6 +544,96 @@ async fn the_socket_refuses_any_origin_but_the_pages_own() {
     assert_eq!(handshake_status(addr, "http://example.com").await, Err(403));
     assert_eq!(
         handshake_status(addr, &format!("http://{addr}.example.com")).await,
+        Err(403)
+    );
+}
+
+#[tokio::test]
+async fn requests_are_answered_only_under_the_servers_own_address_or_a_loopback_name() {
+    let shell = shell(false).await;
+    let addr = shell.local_addr();
+    let port = addr.port();
+
+    for host in [
+        addr.to_string(),
+        format!("localhost:{port}"),
+        format!("LOCALHOST:{port}"),
+        format!("127.0.0.2:{port}"),
+        format!("[::1]:{port}"),
+    ] {
+        for path in ["/", "/surface", "/main.js"] {
+            assert_eq!(
+                status_as(addr, &host, path).await,
+                "HTTP/1.1 200 OK",
+                "{host}{path}"
+            );
+        }
+    }
+
+    for host in [
+        format!("example.com:{port}"),
+        format!("localhost.example.com:{port}"),
+        format!("{addr}.example.com"),
+        format!("192.168.1.20:{port}"),
+        format!("localhost:{}", port.wrapping_add(1).max(1)),
+        "localhost".to_owned(),
+        "127.0.0.1".to_owned(),
+        "example.com".to_owned(),
+    ] {
+        for path in ["/", "/surface", "/main.js", "/ws", "/missing.js"] {
+            assert_eq!(
+                status_as(addr, &host, path).await,
+                "HTTP/1.1 403 Forbidden",
+                "{host}{path}"
+            );
+        }
+    }
+
+    let (status, _, body) = request(addr, "/", "").await;
+    assert_eq!(status, "HTTP/1.1 403 Forbidden", "no Host at all");
+    assert!(!body.contains("stage"));
+    let twice = format!("Host: {addr}\r\nHost: example.com:{port}\r\n");
+    assert_eq!(
+        request(addr, "/", &twice).await.0,
+        "HTTP/1.1 403 Forbidden",
+        "two Hosts"
+    );
+}
+
+#[tokio::test]
+async fn the_socket_refuses_a_page_loaded_under_another_name() {
+    let shell = shell(true).await;
+    let addr = shell.local_addr();
+    let port = addr.port();
+
+    // A page that reached the server under a name of its own has that name as both its origin
+    // and its host, so the two agree with each other and only the name gives it away.
+    for name in [
+        format!("example.com:{port}"),
+        format!("localhost.example.com:{port}"),
+        "example.com".to_owned(),
+    ] {
+        assert_eq!(
+            handshake_status_as(addr, &name, &format!("http://{name}")).await,
+            Err(403),
+            "{name}"
+        );
+        assert_eq!(
+            handshake_status_as(addr, &name, &format!("http://{addr}")).await,
+            Err(403),
+            "{name}"
+        );
+    }
+
+    for name in [format!("localhost:{port}"), format!("[::1]:{port}")] {
+        assert_eq!(
+            handshake_status_as(addr, &name, &format!("http://{name}")).await,
+            Ok(()),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        handshake_status_as(addr, &format!("localhost:{port}"), "http://example.com").await,
         Err(403)
     );
 }

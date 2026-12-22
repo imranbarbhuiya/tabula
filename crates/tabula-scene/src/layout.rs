@@ -36,7 +36,7 @@ impl From<&Content> for LayoutContent {
         match content {
             Content::Web { .. } => Self::Web,
             Content::Client { app_id } => Self::Client {
-                app_id: app_id.clone(),
+                app_id: app_id.as_str().to_owned(),
             },
         }
     }

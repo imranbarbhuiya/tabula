@@ -10,6 +10,11 @@
 //! - A patch with no ops is rejected as [`PatchError::Empty`].
 //! - A successful patch advances the revision by exactly one, however many ops it holds.
 //!
+//! A web surface's document is given whole, or written piece by piece: content that says it is
+//! `streaming` takes [`Op::AppendHtml`] until [`Op::FinishHtml`] completes it. The scene says
+//! which documents are unfinished, so one left open is there to see, and a complete document
+//! refuses further html.
+//!
 //! Every type serialises to flat JSON with snake_case tags, the form a language model emits as
 //! tool-call arguments. Unknown fields and invalid values are rejected on deserialisation.
 //!
@@ -24,4 +29,6 @@ mod surface;
 pub use layout::{Layout, LayoutContent, LayoutError, LayoutSurface};
 pub use patch::{Op, OpError, Patch, PatchError};
 pub use scene::{Revision, Scene};
-pub use surface::{Content, EmptySurfaceId, Placement, Region, RegionError, Surface, SurfaceId};
+pub use surface::{
+    AppId, Content, EmptyAppId, EmptySurfaceId, Placement, Region, RegionError, Surface, SurfaceId,
+};

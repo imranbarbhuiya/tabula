@@ -94,10 +94,8 @@ impl Scene {
             Op::SetContent { id, content } => {
                 self.surface_mut(id)?.content.clone_from(content);
             }
-            Op::AppendHtml { id, chunk } => match &mut self.surface_mut(id)?.content {
-                Content::Web { html } => html.push_str(chunk),
-                Content::Client { .. } => return Err(OpError::NotWeb(id.clone())),
-            },
+            Op::AppendHtml { id, chunk } => self.stream_mut(id)?.0.push_str(chunk),
+            Op::FinishHtml { id } => *self.stream_mut(id)?.1 = false,
             Op::SetTitle { id, title } => {
                 self.surface_mut(id)?.title.clone_from(title);
             }
@@ -128,6 +126,18 @@ impl Scene {
     fn surface_mut(&mut self, id: &SurfaceId) -> Result<&mut Surface, OpError> {
         let index = self.index_of(id)?;
         Ok(&mut self.surfaces[index])
+    }
+
+    /// The html written so far to a surface's unfinished document, and its `streaming` flag.
+    fn stream_mut(&mut self, id: &SurfaceId) -> Result<(&mut String, &mut bool), OpError> {
+        match &mut self.surface_mut(id)?.content {
+            Content::Web {
+                html,
+                streaming: streaming @ true,
+            } => Ok((html, streaming)),
+            Content::Web { .. } => Err(OpError::NotStreaming(id.clone())),
+            Content::Client { .. } => Err(OpError::NotWeb(id.clone())),
+        }
     }
 }
 

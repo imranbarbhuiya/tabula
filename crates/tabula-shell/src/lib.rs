@@ -24,9 +24,22 @@
 //! with an opaque origin: it can run scripts, but it cannot reach the page, another surface or
 //! the network. The WebSocket endpoint refuses a handshake whose `Origin` is not the server's
 //! own, which is what a surface would send.
+//!
+//! The server refuses every request, for the page or the socket, whose `Host` is not the address
+//! it is bound to, a loopback address or `localhost`, on its own port. A page on some other site
+//! that has its name resolve to this machine still sends that name, so it reaches nothing.
+//!
+//! # Documents
+//!
+//! A surface's document is written into its frame as the scene receives it. The page closes the
+//! document, which is when its load events fire and its module scripts run, exactly when the
+//! scene says it is complete: at once for content that is not `streaming`, and on `finish_html`
+//! for content that is. A page that connects while a document is streaming is given what has
+//! been written so far and carries on from there.
 
 mod error;
 mod feed;
+mod host;
 mod protocol;
 mod server;
 

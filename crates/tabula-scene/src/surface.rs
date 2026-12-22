@@ -146,14 +146,66 @@ impl From<PlacementRepr> for Placement {
     }
 }
 
+/// The `app_id` of a Wayland program, which names the windows a client surface shows. Never
+/// empty.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct AppId(String);
+
+impl AppId {
+    pub fn new(app_id: impl Into<String>) -> Result<Self, EmptyAppId> {
+        let app_id = app_id.into();
+        if app_id.is_empty() {
+            Err(EmptyAppId)
+        } else {
+            Ok(Self(app_id))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for AppId {
+    type Error = EmptyAppId;
+
+    fn try_from(app_id: String) -> Result<Self, Self::Error> {
+        Self::new(app_id)
+    }
+}
+
+impl fmt::Display for AppId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("app id must not be empty")]
+pub struct EmptyAppId;
+
 /// What a surface shows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Content {
     /// A document written by the agent and rendered by a web engine.
-    Web { html: String },
+    ///
+    /// The document is either complete or still being written. While `streaming` is true, `html`
+    /// is the document so far: [`Op::AppendHtml`](crate::Op::AppendHtml) continues it and
+    /// [`Op::FinishHtml`](crate::Op::FinishHtml) completes it. A renderer shows it as it grows,
+    /// but runs what waits for the end of a document, such as its load events and module
+    /// scripts, only once it is complete. A complete document changes only by being replaced
+    /// with [`Op::SetContent`](crate::Op::SetContent).
+    ///
+    /// In JSON `streaming` may be left out, which means false, and is left out when false.
+    Web {
+        html: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        streaming: bool,
+    },
     /// An existing Wayland program, shown as a surface.
-    Client { app_id: String },
+    Client { app_id: AppId },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
