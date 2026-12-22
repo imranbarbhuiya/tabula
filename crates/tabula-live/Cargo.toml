@@ -1,0 +1,17 @@
+[package]
+name = "tabula-live"
+description = "Provider-neutral contract for full-duplex live model sessions, with a deterministic scripted provider."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.23"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

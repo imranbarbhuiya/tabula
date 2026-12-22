@@ -1,0 +1,17 @@
+[package]
+name = "tabula-scene"
+description = "The scene document that describes the screen, and the atomic patches that change it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
