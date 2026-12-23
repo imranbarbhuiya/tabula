@@ -588,14 +588,18 @@ export async function elements({ context, report, binary, shot }) {
       async () => {
         const s = await open({ prepare: tapped });
         await s.page.evaluate(() => {
-          // What the page reads is counted where it asks for it.
+          // What the page reads is counted where it asks for it, and takes as long as a message
+          // that is far too large, whatever the speed of the machine.
           const { get } = Object.getOwnPropertyDescriptor(MessageEvent.prototype, "data");
           window.__read = 0;
           Object.defineProperty(MessageEvent.prototype, "data", {
             get() {
               const from = performance.now();
               const data = get.call(this);
-              if (performance.now() - from > 50) window.__read += 1;
+              if (data?.elements?.length > 10_000) {
+                window.__read += 1;
+                while (performance.now() - from < 200);
+              }
               return data;
             },
           });
@@ -607,7 +611,7 @@ export async function elements({ context, report, binary, shot }) {
                const wait = setInterval(() => {
                  if (!window.__port) return;
                  clearInterval(wait);
-                 window.__say("huge", 1_000_000);
+                 window.__say("huge", 20_000);
                  setTimeout(() => document.getElementById("elsewhere").click(), 1000);
                }, 10);
              </script>`,

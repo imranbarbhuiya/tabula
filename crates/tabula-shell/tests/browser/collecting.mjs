@@ -225,6 +225,27 @@ const ALIKE = [
     ["circle 2/3"],
   ],
   [
+    "bars of a chart, of which two are too low to be told",
+    page(
+      "svg { display: block; }",
+      `<svg width="700" height="400">${[300, 200, 3, 400, 150, 2, 350].map((height, n) => `<rect x="${n * 100}" y="${400 - height}" width="80" height="${height}" fill="#fff"/>`).join("")}</svg>`,
+    ),
+    "shape",
+    ["rectangle 1/7", "rectangle 2/7", "rectangle 4/7", "rectangle 5/7", "rectangle 7/7"],
+  ],
+  [
+    "drawings after cards and a line that each have one as an icon",
+    page(
+      "div { width: 300px; padding: 10px; margin: 4px; background: #357; } svg { width: 16px; height: 16px; } .chart { display: block; width: 300px; height: 150px; }",
+      ((drawing) =>
+        `${["One", "Two"].map((words) => `<div>${drawing}<p>${words}</p></div>`).join("")}<p>${drawing} a line of text</p>${drawing.replace("<svg", '<svg class="chart"').repeat(2)}`)(
+        `<svg viewBox="0 0 20 10">${Array.from({ length: 30 }, (_, n) => `<circle cx="${n % 10 * 2 + 1}" cy="${Math.floor(n / 10) * 3 + 2}" r="0.8" fill="#fff"/>`).join("")}</svg>`,
+      ),
+    ),
+    "drawing",
+    ["drawing 4/5", "drawing 5/5"],
+  ],
+  [
     "items of which some cannot be seen and one reads as nothing else does",
     page(
       "ul { margin: 0; } .cover { position: absolute; left: 0; top: 0; width: 100%; height: 28px; background: #123; } li { height: 28px; }",

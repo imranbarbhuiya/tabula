@@ -263,7 +263,7 @@
       let untouchable = false;
       const takesInput = new Set();
       let nodes = 0;
-      /** What can be seen in drawings and is not told, but counts among what reads the same. */
+      /** Pictures and parts of them that can be seen and are not told, but count among what reads the same. */
       const untold = [];
 
       const label = (pieces, otherwise) =>
@@ -543,7 +543,10 @@
             const cells = things.filter((held) => held.kind === "table_cell");
             return result(cells.length === 1 && things.length === 1 ? [self] : [self, ...things]);
           }
-          if (large.length === 0 && texts <= 3) return result([self]);
+          if (large.length === 0 && texts <= 3) {
+            untold.push(...held);
+            return result([self]);
+          }
           // Two boxes around the same thing are one.
           const same = large.length === 1 && large[0];
           if (same && single && same.kind === "card" && same.label === self.label) {
@@ -561,7 +564,9 @@
         if (inline && things.length === 0) return result(things);
         if (words && area(runInk) > 0) {
           // An icon in a line of text is part of the line.
-          const rest = things.filter((held) => !isPicture(held) || area(held.box) > area(runInk) * 0.5);
+          const isIcon = (held) => isPicture(held) && area(held.box) <= area(runInk) * 0.5;
+          untold.push(...things.filter(isIcon));
+          const rest = things.filter((held) => !isIcon(held));
           const text = { ...thing("text", runInk), color: hue, label: label([run.join("")], "text") };
           return result([text, ...rest]);
         }
@@ -632,9 +637,9 @@
       };
       for (const root of raised) adoptSheets(root, [...sheetsOf(root), touchable]);
       try {
-        const seen = found.filter(
-          ({ element, box }) => box.right - box.left >= 4 && box.bottom - box.top >= 4 && !covered(element, box, isSolid),
-        );
+        const isLarge = ({ box }) => box.right - box.left >= 4 && box.bottom - box.top >= 4;
+        untold.push(...found.filter((thing) => isPicture(thing) && !isLarge(thing)));
+        const seen = found.filter((thing) => isLarge(thing) && !covered(thing.element, thing.box, isSolid));
         const things = thinned(seen);
         if (nodes <= MOST_NODES) count(things, seen, untold, isSolid);
         return { things, roots };
@@ -704,7 +709,7 @@
 
     /**
      * Says of each thing that is told which one it is of those that read the same, if there are
-     * others among all that is `seen` or, in a drawing, `untold`. Where those are too many to
+     * others among all that is `seen` or is a picture left `untold`. Where those are too many to
      * look at, nothing is said.
      */
     const count = (things, seen, untold, isSolid) => {
