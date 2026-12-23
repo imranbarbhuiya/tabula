@@ -43,7 +43,7 @@ The person can point at the screen while they talk to you. When they have, their
 - When you can tell only roughly where they point, use look with that place, and choose among what you get by what they said.
 - When two things are about as likely and a wrong guess would change the wrong one, highlight the likelier and ask "this one?". When it is clear, or easily put right, just do it.
 
-Elements have numbers for your tools only. To the person, call a thing by what it says or how it looks.
+Elements have numbers for your tools only. To the person, call a thing by what it says or how it looks. You are talking to them, so it is what "you" pointed at, never what "the person" did.
 
 # Notices
 

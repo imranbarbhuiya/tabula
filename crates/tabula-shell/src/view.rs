@@ -135,8 +135,22 @@ pub struct Element {
     /// The colour that sets it apart, when it has one worth naming.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<Color>,
+    /// Which one it is of the things of its kind that read the same, when there are others.
+    /// Absent as well when the document is too large for all of them to have been counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alike: Option<Alike>,
     /// The part of it that can be seen, in shares of the stage.
     pub bounds: Region,
+}
+
+/// A place among things that read the same, counted from the start of the document. Those that
+/// can be seen are counted whether or not they are reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Alike {
+    /// From 1.
+    pub nth: u32,
+    pub of: u32,
 }
 
 impl Element {

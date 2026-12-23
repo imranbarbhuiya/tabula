@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 
 use crate::captions::Captions;
-use crate::pointing::{self, Pointed};
+use crate::pointing::{self, Pointed, SeenIn};
 use crate::tools::{
     self, Command, Look, MAX_BRIEF_CHARS, MAX_LOOK_CHARS, MAX_SURFACES, MIN_REFIT_PERCENT, Mode,
 };
@@ -713,7 +713,7 @@ impl Runtime {
                 surface.id
             ));
         }
-        if self.whole(id).is_none() {
+        let Some(amendment) = self.whole(id) else {
             return Err(format!(
                 "element: surface `{id}` has no finished document to change one thing in. A \
                  change now has the document written from its brief and what was asked for \
@@ -721,10 +721,17 @@ impl Runtime {
                  Ask again without element, and name the thing in the brief by what it says or \
                  how it looks."
             ));
-        }
+        };
         let (surface, element) = self.known(&view, element)?;
+        let seen_in = if amendment.put_back {
+            SeenIn::Rewrite {
+                changed: !amendment.changes.asked.is_empty(),
+            }
+        } else {
+            SeenIn::Given
+        };
         Ok((
-            pointing::about(surface, element),
+            pointing::about(surface, element, seen_in),
             pointing::in_a_line(element),
         ))
     }

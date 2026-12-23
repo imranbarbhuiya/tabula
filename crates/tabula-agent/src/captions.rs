@@ -207,22 +207,36 @@ mod tests {
 
     #[test]
     fn a_passage_about_pointing_is_never_shown_however_it_comes_back() {
-        const LINE: &str = "<pointing>They pointed at it.</pointing>\nmake this bigger";
+        const PASSAGE: &str = "<pointing>Just before saying this, the person pointed at x 0.80, \
+            y 0.10 of the screen, where the screen is empty.</pointing>";
         let mut captions = Captions::default();
 
-        assert_eq!(
-            captions.hear(Speaker::User, LINE, true),
-            caption(Speaker::User, "make this bigger", true)
+        let earlier = PASSAGE.replace(
+            "Just before saying this,",
+            "Some time before saying this, and before an earlier line,",
         );
+        for line in [
+            format!("{PASSAGE}\nmake this bigger"),
+            format!("{earlier}\nmake this bigger"),
+            format!(" {PASSAGE}\nmake this bigger"),
+            format!("{PASSAGE} make this bigger"),
+            format!("\n{earlier}  make this bigger"),
+        ] {
+            assert_eq!(
+                captions.hear(Speaker::User, &line, true),
+                caption(Speaker::User, "make this bigger", true),
+                "{line:?}"
+            );
 
-        let shown: Vec<String> = LINE
-            .char_indices()
-            .map(|(at, letter)| (&LINE[at..at + letter.len_utf8()], at + 1 == LINE.len()))
-            .filter_map(|(fragment, last)| captions.hear(Speaker::User, fragment, last))
-            .map(|caption| caption.text)
-            .collect();
-        assert_eq!(shown.first().map(String::as_str), Some("m"), "{shown:?}");
-        assert_eq!(shown.last().map(String::as_str), Some("make this bigger"));
+            let shown: Vec<String> = line
+                .char_indices()
+                .map(|(at, letter)| (&line[at..at + letter.len_utf8()], at + 1 == line.len()))
+                .filter_map(|(fragment, last)| captions.hear(Speaker::User, fragment, last))
+                .map(|caption| caption.text)
+                .collect();
+            assert_eq!(shown.first().map(String::as_str), Some("m"), "{shown:?}");
+            assert_eq!(shown.last().map(String::as_str), Some("make this bigger"));
+        }
 
         // Someone who types the tag themselves has said it, and so has one who means less by it.
         let typed = "<pointing>that</pointing> make it bigger";

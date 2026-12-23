@@ -49,7 +49,8 @@
 //! surface's frame, from what is really drawn: headings, list items, table rows and cells,
 //! images, drawings and their parts, blocks that are set apart from what is around them, and
 //! text that stands by itself. Of things nested in one another it reports the one a person would
-//! mean, and leaves out what cannot be seen. It sends them again when the document has changed or
+//! mean, and leaves out what cannot be seen. Of things that read the same it says which one each
+//! is, counting also those that are more than a report holds. It sends them again when the document has changed or
 //! been scrolled, at intervals that grow for as long as that goes on, and once in a few seconds
 //! while a style animates by itself. What is in a shadow root is found and followed like the rest
 //! unless the root is closed.
@@ -98,10 +99,11 @@
 //! presses on the surface.
 //!
 //! A document that sends more messages than an honest one ever would, or messages that take the
-//! page longer to read, is no longer listened to. What it last said it draws stands until it is
-//! replaced or loaded again, and nothing else changes for it: it is still given the rest of its
-//! html, and is still loaded again when it is lost. A single message is always read as a whole,
-//! so one that is large enough can hold the page up once.
+//! page longer to read, is no longer listened to until the surface is given another document.
+//! What it last said it draws stands for as long as it stays in its frame, and once it has been
+//! loaded again it is said to draw nothing. Nothing else changes for it: it is still given the
+//! rest of its html, and is still loaded again when it is lost. A single message is always read
+//! as a whole, so one that is large enough can hold the page up once.
 //!
 //! The server refuses every request, for the page or the socket, whose `Host` is not the address
 //! it is bound to, a loopback address or `localhost`, on its own port. A page on some other site
@@ -127,4 +129,4 @@ pub use error::ShellError;
 pub use protocol::{Caption, ClientMessage, PersonInput, Pointing, ServerMessage, StageSize};
 pub use server::{Shell, ShellConfig, ShellHandle};
 pub use tabula_live::Speaker;
-pub use view::{Color, Element, ElementKind, Found, Point, SurfaceView, View};
+pub use view::{Alike, Color, Element, ElementKind, Found, Point, SurfaceView, View};

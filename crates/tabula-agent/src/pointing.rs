@@ -8,7 +8,7 @@ use std::mem;
 use std::time::Duration;
 
 use tabula_scene::{Region, SurfaceId};
-use tabula_shell::{Element, ElementKind, Point, Pointing, SurfaceView, View};
+use tabula_shell::{Alike, Element, ElementKind, Found, Point, Pointing, SurfaceView, View};
 use tokio::time::Instant;
 
 /// How long something the person pointed at waits for them to say something. It is long enough
@@ -19,13 +19,16 @@ const LASTS: Duration = Duration::from_secs(30);
 /// How many pointings a line can follow. "Swap this one and this one" takes two.
 const MOST: usize = 4;
 
-/// Two pointings at one thing, or at nothing, that are closer than this, in shares of the
-/// screen, are one. Further apart they are two places, even on one thing: a map may be drawn as
-/// a single element.
+/// Places closer than this, in shares of the screen, are one. Two pointings further apart are at
+/// two places, even on one thing: a map may be drawn as a single element.
 const SAME_PLACE: f64 = 0.02;
 
 const OPENING: &str = "<pointing>";
-const CLOSING: &str = "</pointing>\n";
+const CLOSING: &str = "</pointing>";
+
+/// How a passage begins: with the first line after a pointing, and with every later one.
+const JUST_BEFORE: &str = "Just before saying this,";
+const EARLIER: &str = "Some time before saying this, and before an earlier line,";
 
 /// What the person has pointed at of late.
 ///
@@ -58,7 +61,7 @@ impl Pointed {
         if self
             .recent
             .back()
-            .is_some_and(|last| same_target(&last.pointing, &pointing))
+            .is_some_and(|last| last.is_repeated_by(&pointing))
         {
             self.recent.pop_back();
         }
@@ -83,11 +86,7 @@ impl Pointed {
         self.recent.retain(|held| held.since.elapsed() <= LASTS);
         let recent: Vec<String> = self.recent.iter().map(|held| told(held, view)).collect();
         let again = mem::replace(&mut self.told, true);
-        let when = if again {
-            "Some time before saying this, and before an earlier line,"
-        } else {
-            "Just before saying this,"
-        };
+        let when = if again { EARLIER } else { JUST_BEFORE };
         let mut passage = match recent.as_slice() {
             [] => return line,
             [one] => format!("{when} the person pointed at {one}"),
@@ -107,28 +106,41 @@ impl Pointed {
         if again {
             passage.push_str(" This line may be about something else.");
         }
-        format!("{OPENING}{passage}{CLOSING}{line}")
+        format!("{OPENING}{passage}{CLOSING}\n{line}")
     }
 }
 
-fn same_target(a: &Pointing, b: &Pointing) -> bool {
-    let target = |pointing: &Pointing| {
-        let first = pointing.found.first().filter(|found| found.hit);
-        first.map(|found| found.element.id)
-    };
-    target(a) == target(b) && distance(a.at, b.at) < SAME_PLACE
+impl Held {
+    /// Whether `next` is the same pointing made once more. One at a surface nothing was known of
+    /// is made again by a click on the same spot, whatever is known to be there by then.
+    fn is_repeated_by(&self, next: &Pointing) -> bool {
+        let target = |pointing: &Pointing| {
+            let first = pointing.found.first().filter(|found| found.hit);
+            first.map(|found| found.element.id)
+        };
+        let last = &self.pointing;
+        let same_target =
+            target(last) == target(next) || (self.unreported && last.surface == next.surface);
+        same_target && distance(last.at, next.at) < SAME_PLACE
+    }
 }
 
 /// What the person said, without the passage about their pointing that a line may open with.
-/// `line` is as much of it as has been heard, and all of it once it `is_final`. A line someone
-/// typed holds no line break, so it is never taken for one with a passage.
+/// `line` is as much of it as has been heard, and all of it once it `is_final`.
+///
+/// The passage is known by its first words and not by the white space around it, which a
+/// provider may give back otherwise than it was sent. A tag that someone typed themselves is
+/// not followed by those words, and stays.
 pub(crate) fn said(line: &str, is_final: bool) -> &str {
-    let Some(rest) = line.strip_prefix(OPENING) else {
-        let may_become_a_passage = !is_final && OPENING.starts_with(line);
+    let heard = line.trim_start();
+    let openings = [JUST_BEFORE, EARLIER].map(|when| format!("{OPENING}{when}"));
+    if !openings.iter().any(|opening| heard.starts_with(opening)) {
+        let may_become_a_passage =
+            !is_final && openings.iter().any(|opening| opening.starts_with(heard));
         return if may_become_a_passage { "" } else { line };
-    };
-    match rest.split_once(CLOSING) {
-        Some((_, said)) => said,
+    }
+    match heard.split_once(CLOSING) {
+        Some((_, said)) => said.trim_start(),
         None if is_final => line,
         None => "",
     }
@@ -145,42 +157,43 @@ fn told(
     view: &View,
 ) -> String {
     let place = format!("x {:.2}, y {:.2} of the screen", at.x, at.y);
-    let there = |element: &Element| view.element(element.id).is_some();
     let closed = |id: &SurfaceId| view.surface(id).is_none();
-    let numbered = |element: &Element, on: &str| {
-        let now = view.element(element.id).map(|(_, now)| words(now));
-        let now = match now.filter(|now| *now != words(element)) {
-            Some(Some(now)) => format!(", which now reads \"{}\"", quotable(now)),
-            Some(None) => ", which now has no words".to_owned(),
-            None => String::new(),
+    let numbered = |Found { element, .. }: &Found, now: &Element, on: &str| {
+        let reads = match words(now) {
+            now if now == words(element) => String::new(),
+            Some(now) => format!(", which now reads \"{}\"", quotable(now)),
+            None => ", which now has no words".to_owned(),
         };
-        format!("{} (element {}{on}{now})", named(element), element.id)
+        format!("{} (element {}{on}{reads})", named(element), now.id)
     };
 
-    let hits: Vec<&Element> = found
-        .iter()
-        .filter(|found| found.hit)
-        .map(|found| &found.element)
-        .collect();
+    let hits: Vec<&Found> = found.iter().filter(|found| found.hit).collect();
     if let [target, around @ ..] = hits.as_slice() {
-        let on = surface
-            .as_ref()
-            .map(|surface| format!(" on surface `{surface}`"))
-            .unwrap_or_default();
-        if !there(target) {
-            let what_happened = if surface.as_ref().is_some_and(closed) {
+        let on = format!(" on surface `{}`", target.surface);
+        let Some(now) = still_there(target, view) else {
+            let what_happened = if closed(&target.surface) {
                 "That surface has been closed since."
             } else {
-                "That has changed or gone from the screen since."
+                "It no longer has the number it had, because its document was put on screen again \
+                 or changed since. Use look near that place to learn what is there now."
             };
-            return format!("{}{on}, at {place}. {what_happened}", named(target));
-        }
+            return format!(
+                "{}{on}, at {place}. {what_happened}",
+                named(&target.element)
+            );
+        };
         let inside = around
             .iter()
-            .find(|element| there(element))
-            .map(|element| format!(" It is inside {}.", numbered(element, "")))
+            .find_map(|around| Some(numbered(around, still_there(around, view)?, "")))
+            .map(|around| format!(" It is inside {around}."))
             .unwrap_or_default();
-        return format!("{}, at {place}.{inside}", numbered(target, &on));
+        let again = if now.id == target.element.id {
+            ""
+        } else {
+            " Its document was put on screen again or changed since they pointed, and this is the \
+             one that reads the same at that place now."
+        };
+        return format!("{}, at {place}.{inside}{again}", numbered(target, now, &on));
     }
 
     let on = match surface {
@@ -198,16 +211,48 @@ fn told(
     };
     let near: Vec<String> = found
         .iter()
-        .map(|found| &found.element)
-        .filter(|element| there(element))
+        .filter_map(|found| Some(numbered(found, still_there(found, view)?, "")))
         .take(3)
-        .map(|element| numbered(element, ""))
         .collect();
     if near.is_empty() {
         format!("{place}, {on}.")
     } else {
         format!("{place}, {on}. Nearest to it: {}.", near.join(", "))
     }
+}
+
+/// What was found as it is on the screen now. A document that is put on screen again gives what
+/// it draws new numbers, so without the old number it is what reads the same at the same place.
+fn still_there<'a>(
+    Found {
+        surface, element, ..
+    }: &Found,
+    view: &'a View,
+) -> Option<&'a Element> {
+    if let Some((_, now)) = view.element(element.id) {
+        return Some(now);
+    }
+    let corners = |Element { bounds, .. }: &Element| {
+        let (x, y) = (bounds.x(), bounds.y());
+        let end = Point {
+            x: x + bounds.w(),
+            y: y + bounds.h(),
+        };
+        (Point { x, y }, end)
+    };
+    let (start, end) = corners(element);
+    let drawn = view.surface(surface)?.elements.as_ref()?;
+    drawn
+        .iter()
+        .filter(|now| now.kind == element.kind && now.label == element.label)
+        .map(|now| {
+            let (now_start, now_end) = corners(now);
+            let off = distance(start, now_start).max(distance(end, now_end));
+            (off, now)
+        })
+        .filter(|(off, _)| *off < SAME_PLACE)
+        .min_by(|(a, _), (b, _)| a.total_cmp(b))
+        .map(|(_, now)| now)
 }
 
 /// What an element reads or is called. `None` when it has no words, and its label only says
@@ -245,23 +290,39 @@ fn quotable(label: &str) -> String {
     label.replace('"', "'").replace('<', "‹").replace('>', "›")
 }
 
-/// The surfaces that can be seen within `within` of a place, in shares of the screen, and that
-/// no page has said yet what is drawn on.
+/// The surfaces that no page has said yet what is drawn on, and that [`View::around`] would find
+/// something on for this place if they drew something everywhere.
 pub(crate) fn unreported_near(view: &View, place: Point, within: f64) -> Vec<&SurfaceId> {
-    // Far enough inside a box to be in it, and too little to matter.
-    const INSIDE: f64 = 1e-9;
-    let unreported = view.surfaces.iter().filter(|surface| {
-        let bounds = &surface.bounds;
-        let along = |at: f64, from: f64, length: f64| at.min(from + length - INSIDE).max(from);
-        let nearest = Point {
-            x: along(place.x, bounds.x(), bounds.w()),
-            y: along(place.y, bounds.y(), bounds.h()),
+    let filled = |surface: &SurfaceView| Element {
+        id: 0,
+        kind: ElementKind::Card,
+        label: String::new(),
+        color: None,
+        alike: None,
+        bounds: surface.bounds,
+    };
+    let within_reach = |surface: &&SurfaceView| {
+        // Alone, or it could be left out for others that are likelier.
+        let alone = View {
+            aspect: view.aspect,
+            surfaces: view
+                .surfaces
+                .iter()
+                .map(|other| SurfaceView {
+                    id: other.id.clone(),
+                    bounds: other.bounds,
+                    elements: (other.id == surface.id).then(|| vec![filled(other)]),
+                })
+                .collect(),
         };
-        surface.elements.is_none()
-            && distance(nearest, place) <= within + 2.0 * INSIDE
-            && view.surface_at(nearest).map(|top| &top.id) == Some(&surface.id)
-    });
-    unreported.map(|surface| &surface.id).collect()
+        !alone.around(place, within).is_empty()
+    };
+    view.surfaces
+        .iter()
+        .filter(|surface| surface.elements.is_none())
+        .filter(within_reach)
+        .map(|surface| &surface.id)
+        .collect()
 }
 
 /// How far apart two places are, in shares of the screen.
@@ -296,10 +357,24 @@ pub(crate) fn in_a_line(element: &Element) -> String {
     )
 }
 
+/// The document that a thing was seen in, beside the one the writer is given to change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeenIn {
+    /// The same one.
+    Given,
+    /// A rewrite of it that is still arriving, with the changes in it that were asked for
+    /// before, or only laid out anew when none were.
+    Rewrite { changed: bool },
+}
+
 /// What a change is about, for a writer that has the document in front of it and knows nothing
 /// of elements or their numbers: what the thing reads, how it looks, which one it is of those
 /// that read the same, and what is around it.
-pub(crate) fn about(surface: &SurfaceView, element: &Element) -> String {
+///
+/// The elements of a surface are not all there is on it, so those that read the same are never
+/// counted here. Without the shell's count, or with one of another document, the thing is told
+/// by its exact place and by neighbours that read something else.
+pub(crate) fn about(surface: &SurfaceView, element: &Element, seen_in: SeenIn) -> String {
     let elements = surface.elements.as_deref().unwrap_or_default();
     let color = element
         .color
@@ -310,35 +385,61 @@ pub(crate) fn about(surface: &SurfaceView, element: &Element) -> String {
         x: (middle.x - surface.bounds.x()) / surface.bounds.w(),
         y: (middle.y - surface.bounds.y()) / surface.bounds.h(),
     };
-    let mut told = format!(
-        "This change is about one thing in the document: the {}{color}, at the {} of the surface.",
-        named(element),
-        place(on_surface)
-    );
-
     let name = named(element);
-    let alike: Vec<&Element> = elements
-        .iter()
-        .filter(|other| named(other) == name)
-        .collect();
-    if let Some(before) = alike.iter().position(|other| other.id == element.id)
-        && alike.len() > 1
-    {
-        let same = match words(element) {
-            Some(_) => "that read the same",
-            None => "without words",
-        };
+    let counted = element.alike.filter(|_| seen_in == SeenIn::Given);
+    let several = element.alike.is_some()
+        || elements
+            .iter()
+            .any(|other| other.id != element.id && named(other) == name);
+    let uncounted = several && counted.is_none();
+    let place = if uncounted || seen_in != SeenIn::Given {
+        format!(
+            "with its middle {:.0}% of the way across the surface from the left and {:.0}% of the \
+             way down from the top",
+            on_surface.x * 100.0,
+            on_surface.y * 100.0
+        )
+    } else {
+        format!("at the {} of the surface", place(on_surface))
+    };
+    let mut told =
+        format!("This change is about one thing in the document: the {name}{color}, {place}.");
+
+    if let SeenIn::Rewrite { changed } = seen_in {
+        told.push_str(
+            " It was seen in a new version of the document that was not finished yet, so more \
+             may have followed it there, and it is told here as it was there.",
+        );
+        told.push_str(if changed {
+            " That version already had the changes asked for before this one in it, and the \
+             document given above does not, so find the thing as it is once those changes are made."
+        } else {
+            " That version has the same content as the document given above, laid out anew."
+        });
+    }
+
+    let same = match words(element) {
+        Some(_) => "that read the same",
+        None => "without words",
+    };
+    if let Some(Alike { nth, of }) = counted {
         told.push_str(&format!(
-            " {} {}s {same} are drawn there now, and this one is number {} of those, counted \
+            " {of} {}s {same} are drawn there now, and this one is number {nth} of those, counted \
              from the start of the document.",
-            alike.len(),
-            sort(element),
-            before + 1
+            sort(element)
+        ));
+    } else if uncounted {
+        told.push_str(&format!(
+            " Several {}s {same} are drawn there. How many is not known, so tell this one by where \
+             it is and what is around it.",
+            sort(element)
         ));
     }
 
     let index = elements.iter().position(|other| other.id == element.id);
-    let beside = |other: &&Element| !other.holds(element) && !element.holds(other);
+    let beside = |other: &&Element| {
+        !other.holds(element) && !element.holds(other) && !(uncounted && named(other) == name)
+    };
     let (before, after) = elements.split_at(index.unwrap_or_default());
     let before = before.iter().rev().find(beside);
     let after = after.iter().skip(1).find(beside);
@@ -407,6 +508,7 @@ mod tests {
 
     fn element(id: u64, kind: ElementKind, label: &str, y: f64, h: f64) -> Element {
         Element {
+            alike: None,
             id,
             kind,
             label: label.to_owned(),
@@ -578,8 +680,86 @@ mod tests {
         assert_eq!(
             pointed.go_with("this".to_owned(), &later),
             "<pointing>Just before saying this, the person pointed at list item \"Warm\" on \
-             surface `guide`, at x 0.20, y 0.50 of the screen. That has changed or gone from the \
-             screen since.</pointing>\nthis"
+             surface `guide`, at x 0.20, y 0.50 of the screen. It no longer has the number it \
+             had, because its document was put on screen again or changed since. Use look near that \
+             place to learn what is there now.</pointing>\nthis"
+        );
+    }
+
+    #[test]
+    fn what_is_back_unchanged_is_told_with_the_number_it_has_now() {
+        type Edit<'a> = &'a dyn Fn(&mut Vec<Element>);
+        let told = |at: Point, change: Edit<'_>| {
+            let mut pointed = Pointed::default();
+            pointed.add(pointing(at), &view());
+            let mut later = view();
+            let elements = later.surfaces[0].elements.as_mut().unwrap();
+            for element in elements.iter_mut() {
+                element.id += 10;
+            }
+            change(elements);
+            pointed.go_with("this".to_owned(), &later)
+        };
+
+        assert_eq!(
+            told(ON_WARM, &|_| {}),
+            "<pointing>Just before saying this, the person pointed at list item \"Warm\" \
+             (element 14 on surface `guide`), at x 0.20, y 0.50 of the screen. It is inside card \
+             \"Boil · Warm · Pour\" (element 12). Its document was put on screen again or changed \
+             since they pointed, and this is the one that reads the same at that place \
+             now.</pointing>\nthis"
+        );
+        let beside = told(Point { x: 0.2, y: 0.17 }, &|_| {});
+        assert!(
+            beside.contains("Nearest to it: heading \"A pot of tea\" (element 11), card"),
+            "{beside}"
+        );
+
+        let elsewhere = Region::new(0.05, 0.49, 0.3, 0.1).unwrap();
+        let changes: [Edit<'_>; 3] = [
+            &|elements| elements[3].label = "Drink".to_owned(),
+            &|elements| elements[3].kind = ElementKind::Text,
+            &|elements| elements[3].bounds = elsewhere,
+        ];
+        for change in changes {
+            let line = told(ON_WARM, change);
+            assert!(
+                line.contains("It no longer has the number it had") && !line.contains("(element"),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn of_two_boxes_that_read_the_same_the_one_that_was_pointed_at_is_found_again() {
+        let boxes = |first: u64| {
+            surface_with(vec![
+                element(first, ElementKind::Card, "Warm", 0.40, 0.2),
+                element(first + 1, ElementKind::Card, "Warm", 0.41, 0.18),
+            ])
+        };
+        let on = |surface: SurfaceView| View {
+            surfaces: vec![surface],
+            ..view()
+        };
+        let before = on(boxes(1));
+        let mut pointed = Pointed::default();
+        let click = Pointing {
+            at: ON_WARM,
+            surface: Some(SurfaceId::new("guide").unwrap()),
+            found: before.at(ON_WARM),
+        };
+        pointed.add(click, &before);
+
+        let line = pointed.go_with("this".to_owned(), &on(boxes(11)));
+
+        assert!(
+            line.contains("pointed at card \"Warm\" (element 12"),
+            "{line}"
+        );
+        assert!(
+            line.contains("It is inside card \"Warm\" (element 11)"),
+            "{line}"
         );
     }
 
@@ -654,6 +834,44 @@ mod tests {
     }
 
     #[test]
+    fn a_second_click_on_a_surface_that_has_reported_since_takes_the_place_of_the_first() {
+        let unreported = View {
+            surfaces: vec![SurfaceView {
+                elements: None,
+                ..guide()
+            }],
+            ..view()
+        };
+        let line_after = |second: Pointing| {
+            let mut pointed = Pointed::default();
+            let first = Pointing {
+                at: ON_WARM,
+                surface: Some(SurfaceId::new("guide").unwrap()),
+                found: unreported.at(ON_WARM),
+            };
+            pointed.add(first, &unreported);
+            pointed.add(second, &view());
+            pointed.go_with("make this red".to_owned(), &view())
+        };
+
+        let again = line_after(pointing(ON_WARM));
+        assert!(
+            again.starts_with(
+                "<pointing>Just before saying this, the person pointed at list item \"Warm\" \
+                 (element 4 on"
+            ),
+            "{again}"
+        );
+        let elsewhere = line_after(pointing(ON_POUR));
+        assert!(elsewhere.contains("pointed 2 times"), "{elsewhere}");
+        let on_another = line_after(Pointing {
+            surface: Some(SurfaceId::new("timer").unwrap()),
+            ..pointing(ON_WARM)
+        });
+        assert!(on_another.contains("pointed 2 times"), "{on_another}");
+    }
+
+    #[test]
     fn a_surface_is_unreported_only_where_it_can_be_seen() {
         let surface = |id: &str, x: f64, elements: Option<Vec<Element>>| SurfaceView {
             id: SurfaceId::new(id).unwrap(),
@@ -675,10 +893,38 @@ mod tests {
 
         assert_eq!(near(sides(), 0.75, 0.0), ["right"]);
         assert_eq!(near(sides(), 0.45, 0.1), ["right"]);
-        assert!(near(sides(), 0.35, 0.1).is_empty());
+        assert!(near(sides(), 0.3, 0.1).is_empty());
         let mut covered = sides();
         covered.push(surface("cover", 0.5, Some(Vec::new())));
         assert!(near(covered, 0.75, 0.0).is_empty());
+
+        // Wherever it is once it has reported, it has to be missed before.
+        let filled = |x: f64, within: f64| {
+            let right = element(1, ElementKind::Card, "block", 0.0, 1.0);
+            let right = Element {
+                bounds: Region::new(0.5, 0.0, 0.5, 1.0).unwrap(),
+                ..right
+            };
+            let surfaces = vec![
+                surface("left", 0.0, Some(Vec::new())),
+                surface("right", 0.5, Some(vec![right])),
+            ];
+            !View { surfaces, ..view() }
+                .around(Point { x, y: 1.0 }, within)
+                .is_empty()
+        };
+        let mut reached = 0;
+        for (step, within) in (0..=60).flat_map(|step| [(step, 0.0), (step, 0.1), (step, 0.3)]) {
+            let x = f64::from(step) / 100.0;
+            let expected = filled(x, within);
+            reached += usize::from(expected && x < 0.5 - within);
+            assert_eq!(
+                !near(sides(), x, within).is_empty(),
+                expected,
+                "{x}, {within}"
+            );
+        }
+        assert!(reached > 10, "{reached} places reach beyond the spread");
     }
 
     #[tokio::test(start_paused = true)]
@@ -729,7 +975,6 @@ mod tests {
 
         assert_eq!(said(&line, true), "this", "{line}");
         assert!(line.contains("\"' (element 1).‹/pointing›"), "{line}");
-        // Nobody can type a line break into the text line.
         let typed = "<pointing>that</pointing> is what I typed";
         assert_eq!(said(typed, true), typed);
     }
@@ -760,7 +1005,8 @@ mod tests {
         let guide = guide();
         let told = |id: u64| {
             let elements = guide.elements.as_ref().unwrap();
-            about(&guide, elements.iter().find(|one| one.id == id).unwrap())
+            let element = elements.iter().find(|one| one.id == id).unwrap();
+            about(&guide, element, SeenIn::Given)
         };
 
         assert_eq!(
@@ -797,46 +1043,123 @@ mod tests {
         }
     }
 
+    fn tea(id: u64, y: f64, alike: Option<Alike>) -> Element {
+        Element {
+            alike,
+            ..element(id, ElementKind::ListItem, "Tea · 5 min", y, 0.05)
+        }
+    }
+
     #[test]
-    fn of_things_that_read_the_same_a_writer_is_told_which_one_it_is() {
-        let tea = |id: u64, y: f64| element(id, ElementKind::ListItem, "Tea · 5 min", y, 0.05);
+    fn of_things_that_read_the_same_a_writer_is_told_which_one_the_shell_counted_it_as() {
+        // The shell counted forty and reported two of them.
         let menu = surface_with(vec![
             element(1, ElementKind::Heading, "Tea · 5 min", 0.05, 0.05),
-            tea(2, 0.4),
-            tea(3, 0.46),
-            tea(4, 0.52),
-            tea(5, 0.58),
+            tea(2, 0.4, Some(Alike { nth: 7, of: 40 })),
+            tea(3, 0.46, Some(Alike { nth: 9, of: 40 })),
         ]);
-        let told = |index: usize| about(&menu, &menu.elements.as_ref().unwrap()[index]);
+        let told = |index: usize| {
+            about(
+                &menu,
+                &menu.elements.as_ref().unwrap()[index],
+                SeenIn::Given,
+            )
+        };
 
         assert!(
             told(2).starts_with(
                 "This change is about one thing in the document: the list item \"Tea · 5 min\", \
-                 at the middle of the surface. 4 list items that read the same are drawn there \
-                 now, and this one is number 2 of those, counted from the start of the document. \
+                 at the middle of the surface. 40 list items that read the same are drawn there \
+                 now, and this one is number 9 of those, counted from the start of the document. \
                  It comes after"
             ),
             "{}",
             told(2)
         );
-        assert_eq!(told(2).replace("number 2", "number 3"), told(3));
-        assert!(told(1).contains("number 1 of those") && told(4).contains("number 4 of those"));
+        assert!(told(1).contains("number 7 of those"), "{}", told(1));
         assert!(!told(0).contains("of those"), "{}", told(0));
+    }
+
+    #[test]
+    fn things_that_read_the_same_and_were_not_counted_are_told_apart_by_place_and_surroundings() {
+        let menu = surface_with(vec![
+            element(1, ElementKind::Heading, "Drinks", 0.05, 0.05),
+            tea(2, 0.4, None),
+            tea(3, 0.46, None),
+            tea(4, 0.52, None),
+            element(5, ElementKind::Text, "Cash only", 0.9, 0.05),
+        ]);
+        let elements = menu.elements.as_ref().unwrap();
+
+        let told = about(&menu, &elements[2], SeenIn::Given);
+
+        assert!(
+            told.starts_with(
+                "This change is about one thing in the document: the list item \"Tea · 5 min\", \
+                 with its middle 40% of the way across the surface from the left and 49% of the \
+                 way down from the top. Several list items that read the same are drawn there. How \
+                 many is not known, so tell this one by where it is and what is around it. It \
+                 comes after the heading \"Drinks\" and before the text \"Cash only\"."
+            ),
+            "{told}"
+        );
+        assert!(!told.contains("number"), "{told}");
+        assert!(about(&menu, &elements[0], SeenIn::Given).contains("at the top of the surface"));
+    }
+
+    #[test]
+    fn a_thing_seen_in_an_unfinished_rewrite_is_told_as_it_was_there_and_without_a_count() {
+        let menu = surface_with(vec![tea(2, 0.4, Some(Alike { nth: 1, of: 3 }))]);
+        let told = |changed: bool| {
+            let element = &menu.elements.as_ref().unwrap()[0];
+            about(&menu, element, SeenIn::Rewrite { changed })
+        };
+
+        assert!(
+            told(true).starts_with(
+                "This change is about one thing in the document: the list item \"Tea · 5 min\", \
+                 with its middle 40% of the way across the surface from the left and 43% of the \
+                 way down from the top. It was seen in a new version of the document that was not \
+                 finished yet, so more may have followed it there, and it is told here as it was \
+                 there. That version already had the \
+                 changes asked for before this one in it, and the document given above does not, \
+                 so find the thing as it is once those changes are made. Several list items that \
+                 read the same are drawn there. How many is not known, so tell this one by where \
+                 it is and what is around it. The words"
+            ),
+            "{}",
+            told(true)
+        );
+        assert!(
+            told(false).contains(
+                "as it was there. That version has the same content as the document given above, \
+                 laid out anew. Several"
+            ),
+            "{}",
+            told(false)
+        );
     }
 
     #[test]
     fn a_label_that_only_says_what_a_thing_is_is_not_told_as_its_words() {
         let shape = |id: u64, label: &str, y: f64| element(id, ElementKind::Shape, label, y, 0.05);
+        let circle = |id: u64, y: f64| Element {
+            alike: Some(Alike {
+                nth: u32::try_from(id).unwrap(),
+                of: 2,
+            }),
+            ..shape(id, "circle", y)
+        };
         let drawing = surface_with(vec![
-            shape(1, "circle", 0.4),
-            shape(2, "circle", 0.46),
+            circle(1, 0.4),
+            circle(2, 0.46),
             shape(3, "Saturn", 0.52),
             element(4, ElementKind::Card, "block", 0.58, 0.05),
         ]);
         let elements = drawing.elements.as_ref().unwrap();
 
         assert_eq!(
-            about(&drawing, &elements[1]),
+            about(&drawing, &elements[1], SeenIn::Given),
             "This change is about one thing in the document: the circle, at the middle of the \
              surface. 2 circles without words are drawn there now, and this one is number 2 of \
              those, counted from the start of the document. It comes after the circle and before \
@@ -845,7 +1168,7 @@ mod tests {
              change that one alone. The others like it stay as they are, apart from any other \
              change asked for here."
         );
-        assert!(!about(&drawing, &elements[0]).contains('"'));
+        assert!(!about(&drawing, &elements[0], SeenIn::Given).contains('"'));
         assert_eq!(in_a_line(&elements[3]), "4: card, left");
         for (kind, label) in [
             (ElementKind::Image, "image"),

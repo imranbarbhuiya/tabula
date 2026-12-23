@@ -23,6 +23,7 @@ fn surface(name: &str, bounds: Region, elements: &[(u64, Region)]) -> SurfaceVie
             elements
                 .iter()
                 .map(|(id, bounds)| Element {
+                    alike: None,
                     id: *id,
                     kind: ElementKind::Card,
                     label: format!("element {id}"),

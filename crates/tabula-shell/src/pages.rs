@@ -274,6 +274,9 @@ impl Seat {
                     element: Element {
                         id,
                         label: tidy(&element.label),
+                        alike: element
+                            .alike
+                            .filter(|alike| (1..=alike.of).contains(&alike.nth)),
                         bounds,
                         ..element
                     },

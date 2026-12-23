@@ -317,6 +317,31 @@ export async function elements({ context, report, binary, shot }) {
       },
     );
 
+    await report.attempt(
+      "of rows that read the same, each keeps its own number when a script builds them anew",
+      "the same four numbers in the same order after five rows took the place of four, and a new one for the fifth",
+      async () => {
+        const s = await open();
+        const rows = (count) => "<li>same</li>".repeat(count);
+        await s.scene(1, [web("twins", `<!doctype html><style>${LOOKS}</style><ul id="list">${rows(4)}</ul>`)]);
+        const told = async (count) =>
+          (await reportOnce(s, "twins", `a report of ${count} rows`, (last) => last.elements.length === count)).elements.map(
+            (element) => element.id,
+          );
+        const before = await told(4);
+        const { frame } = await shownFrame(s.page, "twins");
+        await frame.evaluate((html) => {
+          list.innerHTML = html;
+        }, rows(5));
+        const after = await told(5);
+        await s.page.close();
+        return {
+          ok: before.every((number, index) => after[index] === number) && new Set(after).size === 5,
+          seen: `${before.join(", ")}, and then ${after.join(", ")}`,
+        };
+      },
+    );
+
     // --- what it costs ---------------------------------------------------------------------------
     await report.attempt(
       "a document that animates every frame for five seconds, and a clock beside it, cause no stream of reports",
@@ -376,8 +401,12 @@ export async function elements({ context, report, binary, shot }) {
                 element(1, { x: -1e308, y: -1e308, w: Infinity, h: Infinity }),
                 element(2, { x: -50, y: -50, w: 1e9, h: 1e9, label: "x".repeat(1e5) }),
                 element(3, { x: NaN }), element(4, { w: -5 }), element(5, { x: 1e6 }), element(6, { kind: "button" }),
-                element(7, { color: "url(http://127.0.0.1/)", label: "cut \\ud83d\\u0000 in\\nhalf \\ud800" }),
+                element(7, { color: "url(http://127.0.0.1/)", label: "cut \\ud83d\\u0000 in\\nhalf \\ud800", alike: { nth: 2, of: 3000, more: 1 } }),
                 element(7, { label: "the same number" }), element(-1), element(1.5), element("8"), null, "x", [],
+                ...[
+                  { nth: 0, of: 2 }, { nth: 3, of: 2 }, { nth: 1.5, of: 2 }, { nth: 1, of: 3001 }, { nth: 1, of: 2 ** 40 },
+                  { nth: "1", of: 2 }, { nth: 1 }, { nth: NaN, of: Infinity }, "1 of 2", null, [1, 2],
+                ].map((alike, index) => element(20 + index, { alike })),
                 ...Array.from({ length: 5000 }, (_, id) => element(100 + id)),
               ],
             };
@@ -444,7 +473,10 @@ export async function elements({ context, report, binary, shot }) {
             most <= 64 &&
             longest <= 80 &&
             labels[1] === "cut in half" &&
-            labels[2] === "lie first.100" &&
+            JSON.stringify(first[1].alike) === '{"nth":2,"of":3000}' &&
+            labels[2] === "lie first.20" &&
+            first.slice(2, 14).at(-1).label === "lie first.100" &&
+            first.slice(2).every((element) => element.alike === undefined) &&
             first[1].color === undefined &&
             lies().every((message) => message.epoch === "scripted" && message.revision === 1) &&
             honest.elements.length === 1 &&
@@ -515,7 +547,7 @@ export async function elements({ context, report, binary, shot }) {
 
     await report.attempt(
       "a streaming document that floods the page is still given the rest of its html, and is loaded again when it leaves its frame",
-      "the next piece and the end of the document in the same frame, and then a new frame with all of it",
+      "the next piece and the end of the document in the same frame, then a new frame with all of it that is said to draw nothing, and the elements of the document that replaces it",
       async () => {
         const s = await open({ prepare: tapped });
         await s.scene(1, [web("flood", `<!doctype html><h1>flood</h1><a id="elsewhere" href="${ELSEWHERE}">another site</a>`, { streaming: true })]);
@@ -534,10 +566,60 @@ export async function elements({ context, report, binary, shot }) {
         await first.frame.evaluate(() => document.getElementById("elsewhere").click()).catch(() => {});
         const next = await frameAfter(s.page, "flood", first.serial);
         await next.frame.waitForFunction(whole);
-        // The new frame starts with a clean record.
-        const again = await until("a report of the document loaded again", () => readings(s, "flood").slice(count).at(-1));
+        await next.frame.waitForFunction(() => window.__port !== undefined);
+        await next.frame.evaluate(() => window.__say("heard again"));
+        await until("the elements to be taken back", () => (lastReport(s, "flood").elements.length === 0 ? true : undefined));
+        // By then whatever the new frame says would have been passed on.
+        await new Promise((resolved) => setTimeout(resolved, 1000));
+        const again = readings(s, "flood").slice(count);
+        await s.ops({ op: "set_content", id: "flood", content: { kind: "web", html: "<!doctype html><h1>calm</h1>" } });
+        const other = await until("a report of another document", () => readings(s, "flood").slice(count + again.length).at(-1));
         await s.page.close();
-        return { ok: same && again === "another site, flood, more", seen: `completed in the same frame: ${same}; loaded again and told: ${again}` };
+        return {
+          ok: same && again.join("|") === "" && again.length === 1 && other === "calm",
+          seen: `completed in the same frame: ${same}; loaded again and told: ${JSON.stringify(again)}; then of another document: ${other}`,
+        };
+      },
+    );
+
+    await report.attempt(
+      "a document that sends one huge message each time it is loaded and then leaves its frame holds the page up only once",
+      "one message read, however often the document is loaded again",
+      async () => {
+        const s = await open({ prepare: tapped });
+        await s.page.evaluate(() => {
+          // What the page reads is counted where it asks for it.
+          const { get } = Object.getOwnPropertyDescriptor(MessageEvent.prototype, "data");
+          window.__read = 0;
+          Object.defineProperty(MessageEvent.prototype, "data", {
+            get() {
+              const from = performance.now();
+              const data = get.call(this);
+              if (performance.now() - from > 50) window.__read += 1;
+              return data;
+            },
+          });
+        });
+        await s.scene(1, [
+          web(
+            "again",
+            `<!doctype html><h1>again</h1><a id="elsewhere" href="${ELSEWHERE}">another site</a><script>
+               const wait = setInterval(() => {
+                 if (!window.__port) return;
+                 clearInterval(wait);
+                 window.__say("huge", 1_000_000);
+                 setTimeout(() => document.getElementById("elsewhere").click(), 1000);
+               }, 10);
+             </script>`,
+          ),
+        ]);
+        let { serial } = await shownFrame(s.page, "again");
+        const loads = 4;
+        for (let load = 1; load < loads; load += 1) ({ serial } = await frameAfter(s.page, "again", serial));
+        await new Promise((resolved) => setTimeout(resolved, 1500));
+        const read = await s.page.evaluate(() => window.__read);
+        await s.page.close();
+        return { ok: read === 1, seen: `${read} huge messages read over ${loads} loads` };
       },
     );
 

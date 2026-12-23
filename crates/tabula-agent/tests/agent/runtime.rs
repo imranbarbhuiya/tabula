@@ -17,8 +17,8 @@ use tabula_model::{
 };
 use tabula_scene::{Content, Op, Patch, Placement, Region, Scene, Surface, SurfaceId};
 use tabula_shell::{
-    Caption, ClientMessage, Color, Element, ElementKind, Point, ServerMessage, Shell, ShellConfig,
-    Speaker,
+    Alike, Caption, ClientMessage, Color, Element, ElementKind, Point, ServerMessage, Shell,
+    ShellConfig, Speaker,
 };
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
@@ -4197,6 +4197,7 @@ fn only_the_binary_writes_to_the_terminal() {
 fn drawn(id: u64, kind: ElementKind, label: &str, bounds: (f64, f64, f64, f64)) -> Element {
     let (x, y, w, h) = bounds;
     Element {
+        alike: None,
         id,
         kind,
         label: label.to_owned(),
@@ -4401,8 +4402,52 @@ async fn what_was_clicked_is_told_as_gone_when_its_document_has_been_replaced_si
     assert_eq!(
         news(front.requests().last().unwrap()),
         "<pointing>Just before saying this, the person pointed at list item \"Warm\" on surface \
-         `guide`, at x 0.30, y 0.60 of the screen. That has changed or gone from the screen \
-         since.</pointing>\nthis one"
+         `guide`, at x 0.30, y 0.60 of the screen. It no longer has the number it had, because \
+         its document was put on screen again or changed since. Use look near that place to learn \
+         what is there now.</pointing>\nthis one"
+    );
+}
+
+#[tokio::test]
+async fn what_was_clicked_is_told_with_its_new_number_once_a_failed_change_has_put_it_back() {
+    let front = after_the_guide([
+        vec![amend("call_2", "Add a step."), finish(StopReason::ToolUse)],
+        says("A step more."),
+        says("That did not work."),
+        says("Red it is."),
+    ]);
+    let writer = Paced::default();
+    let (guide, change) = (writer.response(), writer.response());
+    let mut stage = Stage::start(front.clone(), writer).await;
+    guide_on_screen(&mut stage, &front, guide).await;
+    let page = &mut stage.page;
+    page.type_line("one step more").await;
+    page.hears(Speaker::Model, "A step more.").await;
+    change.write(GUIDE_START).await;
+    page.until("the change to start", |page| {
+        page.is_writing("guide", GUIDE_START)
+    })
+    .await;
+    page.draws("guide", guide_drawn()).await;
+    known(&stage.shell, "guide", 4).await;
+    page.click(0.3, 0.6).await;
+    page.until("the step to be marked", |page| !page.highlights.is_empty())
+        .await;
+
+    change.fail(overloaded()).await;
+    page.hears(Speaker::Model, "That did not work.").await;
+    assert!(page.shows("guide", GUIDE));
+    page.draws("guide", guide_drawn()).await;
+    known(&stage.shell, "guide", 4).await;
+    page.type_line("make this red").await;
+    page.hears(Speaker::Model, "Red it is.").await;
+
+    assert_eq!(
+        news(front.requests().last().unwrap()),
+        "<pointing>Just before saying this, the person pointed at list item \"Warm\" (element 12 \
+         on surface `guide`), at x 0.30, y 0.60 of the screen. It is inside card \"Boil · Warm\" \
+         (element 10). Its document was put on screen again or changed since they pointed, and \
+         this is the one that reads the same at that place now.</pointing>\nmake this red"
     );
 }
 
@@ -4923,5 +4968,81 @@ async fn a_change_about_an_element_tells_the_writer_which_thing_is_meant() {
     assert!(
         asked_for.contains(&format!("<current_document>\n{GUIDE}\n</current_document>")),
         "{asked_for}"
+    );
+}
+
+#[tokio::test]
+async fn a_thing_in_a_half_written_change_is_told_as_seen_in_that_and_not_in_the_whole_document() {
+    let rows = |of: u32| -> Vec<Element> {
+        (1..=of)
+            .map(|nth| Element {
+                alike: Some(Alike { nth, of }),
+                ..drawn(
+                    u64::from(nth),
+                    ElementKind::TableRow,
+                    "Tea",
+                    (0.1, 0.1 * f64::from(nth), 0.8, 0.1),
+                )
+            })
+            .collect()
+    };
+    let front = after_the_guide([
+        vec![
+            amend_element("call_2", "Remove this one.", 1),
+            finish(StopReason::ToolUse),
+        ],
+        says("Gone in a moment."),
+        vec![
+            amend_element("call_3", "Make this one red.", 5),
+            finish(StopReason::ToolUse),
+        ],
+        says("Red it is."),
+    ]);
+    let writer = Paced::default();
+    let (guide, removal, _red) = (writer.response(), writer.response(), writer.response());
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+    guide_written(page, &front, guide).await;
+    page.report_stage(1600, 900).await;
+    page.draws("guide", rows(4)).await;
+    known(&stage.shell, "guide", 4).await;
+    page.type_line("remove this one").await;
+    page.hears(Speaker::Model, "Gone in a moment.").await;
+    removal.write(GUIDE_START).await;
+    page.until("the change to start", |page| {
+        page.is_writing("guide", GUIDE_START)
+    })
+    .await;
+    page.draws("guide", rows(3)).await;
+    known(&stage.shell, "guide", 3).await;
+
+    page.type_line("make this one red").await;
+    page.hears(Speaker::Model, "Red it is.").await;
+
+    eventually("the writer of both changes to be asked", || {
+        writer.requests().len() == 3
+    })
+    .await;
+    let asked_for = news(&writer.requests()[2]);
+    assert!(
+        asked_for.contains(&format!("<current_document>\n{GUIDE}\n</current_document>")),
+        "{asked_for}"
+    );
+    let (first, second) = asked_for
+        .split_once("\n\nA change asked for afterwards: Make this one red.")
+        .unwrap();
+    assert!(
+        first.contains(
+            "4 table rows that read the same are drawn there now, and this one is number 1"
+        ),
+        "{first}"
+    );
+    assert!(
+        second.contains(
+            "It was seen in a new version of the document that was not finished yet, so more may \
+             have followed it there, and it is told here as it was there. That version already had \
+             the changes asked for before this one in it, and the document given above does not"
+        ) && !second.contains("number"),
+        "{second}"
     );
 }

@@ -10,11 +10,12 @@ const PLAIN = "html, body { margin: 0; } body { background: #101418; color: #fff
 /** A document with these styles and this body. */
 const page = (styles, body) => `<!doctype html><style>${PLAIN} ${styles}</style>${body}`;
 
-/** What a surface was last said to draw, as the labels in their order, or undefined before that. */
-const labels = (s, surface) =>
-  s.received
-    .findLast((message) => message.type === "elements" && message.surface === surface)
-    ?.elements.map((element) => element.label);
+/** What a surface was last said to draw, or undefined before that. */
+const lastTold = (s, surface) =>
+  s.received.findLast((message) => message.type === "elements" && message.surface === surface)?.elements;
+
+/** The labels of it in their order. */
+const labels = (s, surface) => lastTold(s, surface)?.map((element) => element.label);
 
 /** Every global that a document's script can declare anew and that looking through it needs. */
 const NAMES = [
@@ -100,6 +101,68 @@ const LAYERED = [
     page("ul { margin: 0; padding: 0 40px; } li { display: flex; justify-content: space-between; }", "<ul><li><span>Flour</span><span>200 g</span></li></ul>"),
     ["Flour · 200 g"],
   ],
+  ...[
+    ["a grain", `background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='90' height='90'%3E%3Cfilter id='n'%3E%3CfeTurbulence baseFrequency='.8'/%3E%3C/filter%3E%3Crect width='90' height='90' filter='url(%23n)' opacity='.2'/%3E%3C/svg%3E"); pointer-events: none;`],
+    ["a white layer that is blended in", "background: #fff; mix-blend-mode: overlay; pointer-events: none;"],
+    ["a black layer with its middle cut out", "background: #000; mask-image: radial-gradient(circle, transparent 60%, #000); pointer-events: none;"],
+    ["a blended layer that takes input", "background: #fff; mix-blend-mode: overlay;"],
+  ].map(([name, style]) => [
+    `${name} over a heading and a text`,
+    page(`.over { position: absolute; inset: 0; ${style} }`, `<h1>Heading</h1><p>Text</p><div class="over"></div>`),
+    ["Heading", "Text"],
+  ]),
+  [
+    "a see-through image over a heading and a text",
+    page(
+      "img { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }",
+      `<h1>Heading</h1><p>Text</p><img alt="Dots" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='9'%3E%3Ccircle cx='4' cy='4' r='1' fill='white'/%3E%3C/svg%3E">`,
+    ),
+    ["Heading", "Text", "Dots"],
+  ],
+  [
+    "what is put into the slots of a component, and what a slot holds when nothing is",
+    page(
+      "h1, p { margin: 0; font-size: 20px; }",
+      `<x-panel><h1 slot="title">Title</h1>loose words<p>A paragraph</p></x-panel>
+       <script>
+         customElements.define("x-panel", class extends HTMLElement {
+           constructor() {
+             super();
+             this.attachShadow({ mode: "open" }).innerHTML =
+               '<slot name="title"></slot><div><slot></slot></div><p style="margin: 0"><slot name="note">Nothing to note</slot></p>';
+           }
+         });
+       </script>`,
+    ),
+    ["Title", "loose words", "A paragraph", "Nothing to note"],
+  ],
+  [
+    "a component's card that is filled by an image put into it",
+    page(
+      "img { display: block; width: 200px; height: 110px; }",
+      `<x-card><img alt="Photo" src="data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA="></x-card>
+       <script>
+         customElements.define("x-card", class extends HTMLElement {
+           constructor() {
+             super();
+             this.attachShadow({ mode: "open" }).innerHTML =
+               '<div style="width: 200px; background: #1e3a5f; line-height: 20px"><slot></slot>Caption</div>';
+           }
+         });
+       </script>`,
+    ),
+    ["Caption", "Photo"],
+  ],
+  [
+    "one thing that is folded away and one that is unfolded, and what has no box of its own",
+    page(
+      "p { margin: 0; } .bare { display: contents; }",
+      `<details><summary>Closed</summary>words <p>A paragraph</p><div class="bare">more words</div></details>
+       <details open><summary>Open</summary>Shown words<p>A shown paragraph</p></details>
+       <div class="bare"><p>Without a box</p></div>`,
+    ),
+    ["Closed", "Shown words", "Open", "A shown paragraph", "Without a box"],
+  ],
   // What is hidden stays so.
   [
     "a gradient that lets nothing through",
@@ -133,6 +196,86 @@ const LAYERED = [
     ["Seen"],
   ],
 ];
+
+/** Rows of cells that all read the same, so that only where one stands says which it is. */
+const table = (rows, cells) =>
+  page(
+    "body { font: 8px/1 system-ui, sans-serif; } table { border-collapse: collapse; } td { height: 10px; width: 40px; padding: 0; }",
+    `<table>${`<tr>${"<td>ok</td>".repeat(cells)}</tr>`.repeat(rows)}</table>`,
+  );
+
+/** Documents in which things read the same, with the kind or kinds to look at and what is told of each of it. */
+const ALIKE = [
+  [
+    "circles around each other, of which the largest and the smallest are not told",
+    page(
+      "svg { display: block; height: 100vh; }",
+      `<svg viewBox="0 0 200 200">${[99, 70, 50, 30, 1].map((r) => `<circle cx="100" cy="100" r="${r}" fill="none" stroke="#fff"/>`).join("")}</svg>`,
+    ),
+    "shape",
+    ["circle 2/5", "circle 3/5", "circle 4/5"],
+  ],
+  [
+    "circles in an icon, which is told as a whole, before and after one in a drawing",
+    page(
+      "svg { display: block; }",
+      ["20", "400", "20"].map((side) => `<svg width="${side}" height="${side}" viewBox="0 0 20 20"><circle cx="10" cy="10" r="9" fill="#fff"/></svg>`).join(""),
+    ),
+    "shape",
+    ["circle 2/3"],
+  ],
+  [
+    "items of which some cannot be seen and one reads as nothing else does",
+    page(
+      "ul { margin: 0; } .cover { position: absolute; left: 0; top: 0; width: 100%; height: 28px; background: #123; } li { height: 28px; }",
+      `<ul><li>same</li><li>same</li><li>other</li><li style="opacity: 0">same</li><li>same</li><li style="position: absolute; top: -90px">same</li></ul><div class="cover"></div>`,
+    ),
+    "list_item",
+    ["same 1/2", "other", "same 2/2"],
+  ],
+  [
+    "long items that differ only past what is told of them",
+    page("ul { margin: 0; }", `<ul>${["one", "two"].map((end) => `<li>${"long ".repeat(20)}${end}</li>`).join("")}</ul>`),
+    "list_item",
+    [1, 2].map((nth) => `${"long ".repeat(20).slice(0, 79)}… ${nth}/2`),
+  ],
+  [
+    "a circle beside an illustration of more circles than are counted, and words that are",
+    page(
+      "svg { display: block; float: left; }",
+      `<svg width="400" height="400" viewBox="0 0 20 20"><circle cx="8" cy="8" r="7" fill="#fff"/><text x="2" y="19" font-size="2" fill="#fff">A</text><text x="12" y="19" font-size="2" fill="#fff">A</text></svg>
+       <svg width="400" height="400" viewBox="0 0 20 20">${Array.from({ length: 400 }, (_, n) => `<circle cx="${n % 20}" cy="${Math.floor(n / 20)}" r="0.4" fill="#fff"/>`).join("")}</svg>`,
+    ),
+    ["shape", "text"],
+    ["circle", "A 1/2", "A 2/2"],
+  ],
+  [
+    "a document that is too large for all of it to be looked through",
+    page("ul { margin: 0; }", `<ul><li>same</li><li>same</li></ul>${"<i hidden></i>".repeat(3100)}`),
+    "list_item",
+    ["same", "same"],
+  ],
+];
+
+/** A document that takes note of every port its scripts can come by while it is written. */
+const PROWLER = page(
+  "",
+  `<script>
+     const caught = [];
+     const note = (how, value) => { if (value instanceof MessagePort) caught.push(how); };
+     note("event", window.event?.target);
+     Error.prepareStackTrace = (error, sites) => sites;
+     for (const site of new Error().stack) {
+       note("this", site.getThis());
+       if (site.getFunction()?.name === "port.onmessage") caught.push("function");
+     }
+     delete Error.prepareStackTrace;
+     let own = "lost";
+     addEventListener("mine", () => { own = window.event?.type; });
+     dispatchEvent(new Event("mine"));
+     document.write("<h1>" + (caught.join(", ") || "nothing") + "; " + own + "</h1>");
+   </script>`,
+);
 
 /** A document with one thing of every kind, and a drawing with a shape of every colour. */
 const COLOURS = {
@@ -238,6 +381,73 @@ export async function collecting({ context, report, binary }) {
       `the right things of each of ${LAYERED.length} documents`,
       async () => {
         const documents = LAYERED.map(([name, html, wanted]) => ({ name, html, wanted }));
+        return outcome(documents, await mistold(documents));
+      },
+    );
+
+    await report.attempt(
+      "what reads the same is told by its place among all of it that can be seen, told or not",
+      `the right places in each of ${ALIKE.length} documents`,
+      async () => {
+        const s = await Scripted.open(context, url);
+        const wrong = [];
+        for (const [index, [name, html, kind, wanted]] of ALIKE.entries()) {
+          await s.scene(index + 1, [web(`a${index}`, html)]);
+          const places = () =>
+            lastTold(s, `a${index}`)
+              ?.filter((element) => [kind].flat().includes(element.kind))
+              .map(({ label, alike }) => (alike ? `${label} ${alike.nth}/${alike.of}` : label));
+          await until(name, () => JSON.stringify(places()) === JSON.stringify(wanted) || undefined).catch(() => {
+            wrong.push(`${name}: told ${JSON.stringify(places())} for ${JSON.stringify(wanted)}`);
+          });
+        }
+        await s.page.close();
+        return outcome(ALIKE, wrong);
+      },
+    );
+
+    await report.attempt(
+      "of a table with more rows and cells than are told, each one told is told by its place among all of them",
+      "65 rows, and 100 cells in tens, each with the number that where it is drawn comes to",
+      async () => {
+        const s = await Scripted.open(context, url);
+        await s.scene(1, [
+          web("rows", table(65, 2), { placement: { kind: "region", x: 0, y: 0, w: 0.5, h: 1 } }),
+          web("cells", table(10, 10), { placement: { kind: "region", x: 0.5, y: 0, w: 0.5, h: 1 } }),
+        ]);
+        const reported = (surface, kind) =>
+          until(`the report of the ${surface}`, () => lastTold(s, surface)?.filter((element) => element.kind === kind));
+        const [rows, cells] = [await reported("rows", "table_row"), await reported("cells", "table_cell")];
+        const drawn = {};
+        for (const surface of ["rows", "cells"]) {
+          const { frame } = await shownFrame(s.page, surface);
+          drawn[surface] = await frame.evaluate((name) => {
+            return [...document.querySelectorAll(name === "rows" ? "tr" : "td")].map((element) => {
+              const { left, top } = element.getBoundingClientRect();
+              return [left / innerWidth, top / innerHeight];
+            });
+          }, surface);
+        }
+        await s.page.close();
+        const misplaced = (told, from, places) =>
+          told.filter(({ bounds, alike }) => {
+            const [x, y] = places[(alike?.nth ?? 0) - 1] ?? [];
+            const near = Math.abs(from + x / 2 - bounds.x) < 0.001 && Math.abs(y - bounds.y) < 0.001;
+            return !near || alike.of !== places.length;
+          });
+        const wrong = [...misplaced(rows, 0, drawn.rows), ...misplaced(cells, 0.5, drawn.cells)];
+        return {
+          ok: rows.length === 64 && cells.length === 54 && wrong.length === 0,
+          seen: `${rows.length} rows and ${cells.length} cells told, of which in the wrong place: ${JSON.stringify(wrong.slice(0, 3))}`,
+        };
+      },
+    );
+
+    await report.attempt(
+      "a script finds no way to the port its document came by, and still finds its own events",
+      "nothing caught, and the event that the document sent itself",
+      async () => {
+        const documents = [{ name: "a prowling document", html: PROWLER, wanted: ["nothing; mine"] }];
         return outcome(documents, await mistold(documents));
       },
     );

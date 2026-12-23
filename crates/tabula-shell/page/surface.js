@@ -6,14 +6,15 @@
  * Something a document draws, with its box in shares of the stage.
  *
  * @typedef {{x: number, y: number, w: number, h: number}} Bounds
- * @typedef {{id: number, kind: string, label: string, color?: string, bounds: Bounds}} Drawn
+ * @typedef {{nth: number, of: number}} Alike Which one it is of those that read the same.
+ * @typedef {{id: number, kind: string, label: string, color?: string, alike?: Alike, bounds: Bounds}} Drawn
  */
 
 /**
  * What a document last said it draws, measured in a frame of this size, with every box in pixels
  * of it.
  *
- * @typedef {{id: number, kind: string, label: string, color?: string} & Bounds} Said
+ * @typedef {{id: number, kind: string, label: string, color?: string, alike?: Alike} & Bounds} Said
  * @typedef {{width: number, height: number, elements: Said[]}} Word
  */
 
@@ -31,6 +32,7 @@
  * @property {number} overdue The timer that shows the frame without its document's word, or 0.
  * @property {number} reloading The timer that loads the lost document again, or 0.
  * @property {Word | null} drawn What the document last said it draws.
+ * @property {boolean} silenced Whether the document is no longer listened to.
  * @property {number} counted When `heard` and `reading` began to be counted.
  * @property {number} heard How many messages the document has sent since then.
  * @property {number} reading How long it has taken to read them, in milliseconds.
@@ -59,6 +61,9 @@ const MOST_READING_MS = 100;
 /** The most of a report that is passed on, whatever the document says. */
 const MOST_ELEMENTS = 64;
 const LONGEST_LABEL = 80;
+
+/** The most things that can read the same, since no more of a document is looked through. */
+const MOST_ALIKE = 3000;
 
 const KINDS = new Set([
   "heading",
@@ -278,9 +283,10 @@ export class WebSurface {
   /**
    * @param {string} html
    * @param {boolean} streaming
+   * @param {boolean} [silenced] Whether the document is not listened to from the start.
    * @returns {Frame}
    */
-  #load(html, streaming) {
+  #load(html, streaming, silenced = false) {
     const element = document.createElement("iframe");
     element.setAttribute("sandbox", "allow-scripts");
     element.title = this.#title;
@@ -300,6 +306,7 @@ export class WebSurface {
       overdue: 0,
       reloading: 0,
       drawn: null,
+      silenced,
       counted: performance.now(),
       heard: 0,
       reading: 0,
@@ -314,7 +321,7 @@ export class WebSurface {
     );
     // Whatever arrives here may have been sent by the document's scripts, so it is acted on
     // only where the document could have brought the same about by itself.
-    port1.onmessage = (event) => {
+    const listen = (/** @type {MessageEvent} */ event) => {
       const started = performance.now();
       if (started - frame.counted > 1000) {
         frame.counted = started;
@@ -327,8 +334,14 @@ export class WebSurface {
       this.#hear(frame, event.data);
       frame.reading += performance.now() - started;
       // The port stays open, because the document may still be on its way into the frame.
-      if (frame.heard > MOST_MESSAGES || frame.reading > MOST_READING_MS) port1.onmessage = null;
+      if (frame.heard > MOST_MESSAGES || frame.reading > MOST_READING_MS) {
+        frame.silenced = true;
+        port1.onmessage = null;
+      }
     };
+    // What arrives on a port that was never started is kept, and on one that was it is dropped.
+    if (silenced) port1.start();
+    else port1.onmessage = listen;
     exit.port1.onmessage = () => {
       exit.port1.close();
       this.#lose(frame);
@@ -358,14 +371,16 @@ export class WebSurface {
   /**
    * Reports what the document on screen draws, if that is news, at once or when the last report
    * is long enough ago. Nothing is said while a new document is on its way: the one on screen is
-   * no longer the surface's, and the new one is not to be seen yet.
+   * no longer the surface's, and the new one is not to be seen yet. One that is not listened to
+   * from the start is said to draw nothing, in place of what it said before it was loaded again.
    *
    * @param {boolean} [now] Whether it is reported whenever the last report was.
    */
   #tell(now = false) {
     const frame = this.#shown;
-    if (!frame || frame !== this.#live || frame.lost || frame.drawn === null) return;
-    const { drawn } = frame;
+    if (!frame || frame !== this.#live || frame.lost) return;
+    const { drawn, silenced } = frame;
+    if (drawn === null && !silenced) return;
     const rest = this.#reportedAt + REPORT_INTERVAL_MS - performance.now();
     if (rest > 0 && !this.#asked && !now) {
       this.#reporting ||= setTimeout(() => {
@@ -374,7 +389,7 @@ export class WebSurface {
       }, rest);
       return;
     }
-    const elements = this.#placed(frame.element, drawn);
+    const elements = drawn === null ? [] : this.#placed(frame.element, drawn);
     if (elements === null) return;
     const said = JSON.stringify(elements);
     if (said === this.#reported) return;
@@ -456,18 +471,20 @@ export class WebSurface {
 
   /**
    * Loads the document of a lost frame again, in a fresh frame, from all the html the scene has
-   * given it.
+   * given it. One that is no longer listened to stays so, or it would be given the time to hold
+   * the page up anew each time it leaves its frame.
    *
    * @param {Frame} frame
    */
   #reload(frame) {
     if (frame !== this.#live) return;
-    const fresh = this.#load(frame.html, frame.streaming);
+    const fresh = this.#load(frame.html, frame.streaming, frame.silenced);
     this.#live = fresh;
     if (frame === this.#shown) {
       const hadFocus = document.activeElement === frame.element;
       this.#shown = fresh;
       if (hadFocus) this.focus();
+      this.#tell();
     } else {
       fresh.element.classList.add("incoming");
       this.#expectReport(fresh);
@@ -499,13 +516,36 @@ function word(said) {
   if (!Number.isFinite(width) || !Number.isFinite(height)) return null;
   const elements = [];
   for (const claim of said.elements.slice(0, MOST_ELEMENTS)) {
-    const { id, kind, label, color, x, y, w, h } = claim ?? {};
+    const { id, kind, label, color, alike, x, y, w, h } = claim ?? {};
     if (!Number.isSafeInteger(id) || id < 0) continue;
     if (!KINDS.has(kind) || typeof label !== "string") continue;
     if (![x, y, w, h].every(Number.isFinite)) continue;
-    elements.push({ id, kind, label: line(label), ...(COLORS.has(color) && { color }), x, y, w, h });
+    const place = among(alike);
+    elements.push({
+      id,
+      kind,
+      label: line(label),
+      ...(COLORS.has(color) && { color }),
+      ...(place && { alike: place }),
+      x,
+      y,
+      w,
+      h,
+    });
   }
   return { width, height, elements };
+}
+
+/**
+ * A place among things that read the same, or null when it cannot be one.
+ *
+ * @param {any} alike
+ * @returns {Alike | null}
+ */
+function among(alike) {
+  const { nth, of } = alike ?? {};
+  if (!Number.isInteger(nth) || !Number.isInteger(of)) return null;
+  return nth >= 1 && nth <= of && of <= MOST_ALIKE ? { nth, of } : null;
 }
 
 /**

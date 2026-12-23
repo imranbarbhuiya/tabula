@@ -3,7 +3,8 @@ use std::borrow::Cow;
 use serde_json::json;
 use tabula_scene::{Content, Op, Patch, Placement, Region, Revision, Scene, Surface, SurfaceId};
 use tabula_shell::{
-    Caption, ClientMessage, Color, Element, ElementKind, Point, ServerMessage, Speaker, StageSize,
+    Alike, Caption, ClientMessage, Color, Element, ElementKind, Point, ServerMessage, Speaker,
+    StageSize,
 };
 
 fn id(name: &str) -> SurfaceId {
@@ -292,6 +293,10 @@ fn a_report_of_elements_round_trips_through_its_pinned_json_form() {
       "kind": "list_item",
       "label": "1 · Boil fresh water.",
       "color": "green",
+      "alike": {
+        "nth": 2,
+        "of": 5
+      },
       "bounds": {
         "x": 0.05,
         "y": 0.25,
@@ -311,6 +316,7 @@ fn a_report_of_elements_round_trips_through_its_pinned_json_form() {
                 kind: ElementKind::Heading,
                 label: "A pot of tea".to_owned(),
                 color: None,
+                alike: None,
                 bounds: Region::new(0.05, 0.1, 0.4, 0.1).unwrap(),
             },
             Element {
@@ -318,6 +324,7 @@ fn a_report_of_elements_round_trips_through_its_pinned_json_form() {
                 kind: ElementKind::ListItem,
                 label: "1 · Boil fresh water.".to_owned(),
                 color: Some(Color::Green),
+                alike: Some(Alike { nth: 2, of: 5 }),
                 bounds: Region::new(0.05, 0.25, 0.5, 0.05).unwrap(),
             },
         ],

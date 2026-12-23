@@ -6,7 +6,7 @@ use tabula_scene::{
     Content, Op, OpError, Patch, PatchError, Placement, Region, Revision, Scene, Surface, SurfaceId,
 };
 use tabula_shell::{
-    Caption, ClientMessage, Color, Element, ElementKind, PersonInput, Point, Pointing,
+    Alike, Caption, ClientMessage, Color, Element, ElementKind, PersonInput, Point, Pointing,
     ServerMessage, Shell, ShellConfig, ShellHandle, Speaker, StageSize,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -938,6 +938,7 @@ fn region(x: f64, y: f64, w: f64, h: f64) -> Region {
 
 fn element(id: u64, label: &str, bounds: Region) -> Element {
     Element {
+        alike: None,
         id,
         kind: ElementKind::ListItem,
         label: label.to_owned(),
@@ -1030,6 +1031,7 @@ async fn a_page_says_what_is_drawn_and_is_held_to_the_limits_of_a_report() {
 
     let red = Element {
         color: Some(Color::Red),
+        alike: Some(Alike { nth: 2, of: 5 }),
         ..element(7, "  one\n\u{7}two ", region(0.6, 0.1, 0.2, 0.1))
     };
     let report = drawn(
@@ -1038,7 +1040,10 @@ async fn a_page_says_what_is_drawn_and_is_held_to_the_limits_of_a_report() {
         vec![
             red,
             element(7, "the same number again", region(0.6, 0.3, 0.2, 0.1)),
-            element(8, "half outside", region(0.4, 0.4, 0.2, 0.1)),
+            Element {
+                alike: Some(Alike { nth: 6, of: 5 }),
+                ..element(8, "half outside", region(0.4, 0.4, 0.2, 0.1))
+            },
             element(9, "all outside", region(0.1, 0.5, 0.2, 0.1)),
             element(10, &"x".repeat(500), region(0.6, 0.6, 0.2, 0.1)),
         ],
@@ -1055,6 +1060,8 @@ async fn a_page_says_what_is_drawn_and_is_held_to_the_limits_of_a_report() {
         .clone()
         .unwrap();
     assert_eq!(known[0].color, Some(Color::Red));
+    assert_eq!(known[0].alike, Some(Alike { nth: 2, of: 5 }));
+    assert_eq!(known[1].alike, None, "there is no sixth of five");
     let kept = known[1].bounds;
     assert!(
         (kept.x() - 0.5).abs() < 1e-9 && (kept.w() - 0.1).abs() < 1e-9,
