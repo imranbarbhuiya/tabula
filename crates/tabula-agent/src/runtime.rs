@@ -52,12 +52,11 @@ const SESSION_LOST: &str =
     "I can't reach the model I think with, so I can't answer. Start me again once that is fixed.";
 
 /// What the person is told when the session has lasted as long as one can.
-const SESSION_EXPIRED: &str =
-    "We have talked for as long as I can in one go, so I can't answer. Start me again to go on.";
+const SESSION_EXPIRED: &str = "I can only stay on for so long at a time, and that time is up. Start me again to begin afresh.";
 
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
-    #[error("the session with the front model failed")]
+    #[error("the session with the front model ended")]
     Session(#[source] LiveError),
 }
 
@@ -72,10 +71,11 @@ pub enum RuntimeError {
 pub enum Trouble {
     /// A surface's document could not be written.
     WritingFailed { surface: SurfaceId, detail: String },
-    /// The session with the front model failed, which ends the runtime. `detail` is the
-    /// failure with everything that led to it. [`Runtime::run`] returns the failure as well,
+    /// The session with the front model failed or reached the longest it may last, which ends
+    /// the runtime. `detail` is why, with everything that led to it. [`Runtime::run`] returns it
+    /// as well,
     /// but someone who waits to stop the system only learns of it here.
-    SessionFailed { detail: String },
+    SessionEnded { detail: String },
 }
 
 impl fmt::Display for Trouble {
@@ -85,7 +85,7 @@ impl fmt::Display for Trouble {
                 f,
                 "writing the document of surface `{surface}` failed: {detail}"
             ),
-            Self::SessionFailed { detail } => f.write_str(detail),
+            Self::SessionEnded { detail } => f.write_str(detail),
         }
     }
 }
@@ -111,7 +111,8 @@ impl fmt::Debug for Tell {
 /// withheld if that is still waiting to be sent, and what it did stands. A document it asked for
 /// is written to its end and reported like any other: a surface that turns out unwanted is
 /// closed with one call, while one wiped at a passing "wait" would have to be written all over
-/// again. The next result the front model is given shows it the screen as it is.
+/// again. The front model is not told what a cancelled call did: it learns of a document from
+/// the notice, and of anything else from the next result that shows it the screen.
 ///
 /// A document that fails never stays open. One that was to replace a complete document leaves
 /// that document on screen, or puts it back if the new one had started to arrive. One that
@@ -408,7 +409,7 @@ impl Runtime {
             };
             self.shell.standing(Some(told.to_owned()));
             let error = RuntimeError::Session(error);
-            (self.tell.0)(Trouble::SessionFailed {
+            (self.tell.0)(Trouble::SessionEnded {
                 detail: with_causes(&error),
             });
             error

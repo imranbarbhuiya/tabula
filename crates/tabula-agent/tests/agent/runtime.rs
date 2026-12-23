@@ -3923,8 +3923,8 @@ async fn troubles_are_told_to_whoever_runs_the_runtime() {
                 surface: id("guide"),
                 detail: "the model provider is overloaded: busy".to_owned(),
             },
-            Trouble::SessionFailed {
-                detail: "the session with the front model failed: the live session failed: the \
+            Trouble::SessionEnded {
+                detail: "the session with the front model ended: the live session failed: the \
                          model provider rejected the credentials: invalid x-api-key"
                     .to_owned(),
             },
@@ -4110,8 +4110,8 @@ async fn a_session_that_lasted_as_long_as_it_may_is_not_called_unreachable() {
     assert_eq!(
         page.standing.as_deref(),
         Some(
-            "We have talked for as long as I can in one go, so I can't answer. Start me again to \
-             go on."
+            "I can only stay on for so long at a time, and that time is up. Start me again to \
+             begin afresh."
         )
     );
     let ended = runtime.await.unwrap();

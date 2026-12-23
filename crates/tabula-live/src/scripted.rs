@@ -149,12 +149,13 @@ impl fmt::Display for Matcher {
 /// line, and the step goes on waiting:
 ///
 /// - A frame of one of [`Script::streams`] that the step does not expect.
-/// - The result of a call that the script has cancelled by then, unless the
-///   step names that call. A consumer may have sent it before it learnt of
-///   the cancellation, and the script cannot tell that from one that did not
-///   heed it. Only the one result the call was still owed is dropped: a second
-///   is unexpected, and so is any for a call that was answered before it was
-///   cancelled or that the script never made.
+/// - The result of a call that the script has cancelled by then, unless this
+///   step or a later one expects it. A consumer may have sent it before it
+///   learnt of the cancellation, and the script cannot tell that from one
+///   that did not heed it, so whether a consumer heeds cancellations takes a
+///   session played by hand to test. Only the one result the call was still
+///   owed is dropped: a second is unexpected, and so is any for a call that
+///   was answered before it was cancelled or that the script never made.
 ///
 /// An input is accepted when sending it succeeds and refused when sending it
 /// fails with [`LiveError::Closed`]. No accepted input goes unchecked, so any
@@ -250,18 +251,30 @@ impl Droppable {
     }
 
     /// Whether to drop an input that is not the one `waiting` expects, if a
-    /// step is waiting at all.
-    fn drops(&mut self, input: &Input, waiting: Option<&Matcher>) -> bool {
+    /// step is waiting at all. `later` is the steps after it.
+    fn drops(&mut self, input: &Input, waiting: Option<&Matcher>, later: &[Step]) -> bool {
         match input {
             Input::Audio(_) => self.streams.contains(&Media::Audio),
             Input::Video(_) => self.streams.contains(&Media::Video),
             Input::ToolResult { call_id, .. } => {
                 !waiting.is_some_and(|expected| expected.names_call(call_id))
+                    && !expected_later(call_id, later)
                     && self.cancelled_calls.remove(call_id)
             }
             Input::Text(_) | Input::Interrupt | Input::Notice(_) => false,
         }
     }
+}
+
+/// Whether one of these steps expects a result for this call, and not for
+/// another that the script makes under the same id by then.
+fn expected_later(call_id: &str, steps: &[Step]) -> bool {
+    steps
+        .iter()
+        .take_while(|step| {
+            !matches!(step, Step::Emit(Event::ToolCall { call_id: made, .. }) if made == call_id)
+        })
+        .any(|step| matches!(step, Step::Expect(expected) if expected.names_call(call_id)))
 }
 
 async fn play(
@@ -273,7 +286,10 @@ async fn play(
         streams: script.streams,
         ..Droppable::default()
     };
-    for (step, action) in script.steps.into_iter().enumerate() {
+    let total = script.steps.len();
+    let mut steps = script.steps.into_iter();
+    while let Some(action) = steps.next() {
+        let step = total - steps.len() - 1;
         match action {
             Step::Emit(event) => {
                 droppable.emitting(&event);
@@ -291,7 +307,7 @@ async fn play(
                     match received {
                         Some(input)
                             if !expected.matches(&input)
-                                && droppable.drops(&input, Some(&expected)) => {}
+                                && droppable.drops(&input, Some(&expected), steps.as_slice()) => {}
                         received => break received,
                     }
                 };
@@ -318,8 +334,8 @@ async fn play(
     let mut accepting = true;
     let surplus = loop {
         let received = tokio::select! {
-            // Looked at first, so that media which never pause cannot keep
-            // the session from ending.
+            // Looked at first, so that the session ends as soon as it can
+            // even while media keep coming.
             biased;
             // Every permit is free only once the consumer has received every
             // event, and until then an input is still accepted and checked.
@@ -337,7 +353,7 @@ async fn play(
             received = inputs.recv() => received,
         };
         match received {
-            Some(input) if droppable.drops(&input, None) => {}
+            Some(input) if droppable.drops(&input, None, &[]) => {}
             surplus => break surplus,
         }
     };

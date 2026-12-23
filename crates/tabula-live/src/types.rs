@@ -313,7 +313,14 @@ pub enum Event {
         interrupted: bool,
     },
     /// `text` is a fragment to append to the speaker's current utterance;
-    /// `is_final` marks the last fragment of that utterance.
+    /// `is_final` marks the last fragment of that utterance, and may come
+    /// with no text.
+    ///
+    /// Every utterance of either speaker ends with a final fragment, except
+    /// one of the model's that [`Event::SpeechStopped`] reported as
+    /// interrupted, and no fragment of an utterance follows its end. A
+    /// provider whose service does not mark where an utterance ends has to
+    /// decide that itself, or what is said next is appended to it.
     Transcript {
         speaker: Speaker,
         text: String,

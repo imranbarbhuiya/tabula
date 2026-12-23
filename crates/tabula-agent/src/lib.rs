@@ -84,7 +84,7 @@ pub(crate) fn release(mut stream: ResponseStream) {
 /// the captions before its connection closes.
 ///
 /// A session that fails does not take the screen down with it. The runtime reports it as
-/// [`Trouble::SessionFailed`], and the shell keeps serving the last screen, without the input
+/// [`Trouble::SessionEnded`], and the shell keeps serving the last screen, without the input
 /// and under the standing message that tells the person, until `stop` resolves. The failure is
 /// then returned.
 pub async fn serve(

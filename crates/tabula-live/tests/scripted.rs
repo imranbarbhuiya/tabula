@@ -812,3 +812,35 @@ async fn a_step_that_names_a_cancelled_call_checks_its_result() {
         )
     );
 }
+
+#[tokio::test]
+async fn the_result_of_a_cancelled_call_is_not_dropped_ahead_of_a_later_step_that_expects_it() {
+    let steps = vec![
+        call("call_1"),
+        cancel("call_1"),
+        Step::Expect(Matcher::Text("thanks".to_owned())),
+        result_expected("call_1"),
+    ];
+    let failure = play(connect(steps).await, vec![result("call_1")]).await.1;
+    assert_eq!(
+        failure.as_deref(),
+        Some(
+            r#"script step 2: expected text "thanks", received a tool result for call "call_1" with output "done""#
+        )
+    );
+
+    let made_again = vec![
+        call("call_1"),
+        cancel("call_1"),
+        Step::Expect(Matcher::Text("thanks".to_owned())),
+        call("call_1"),
+        result_expected("call_1"),
+    ];
+    let inputs = vec![
+        result("call_1"),
+        Input::Text("thanks".to_owned()),
+        result("call_1"),
+    ];
+    let failure = play(connect(made_again).await, inputs).await.1;
+    assert_eq!(failure, None, "the later step expects the second call's");
+}

@@ -7,16 +7,16 @@
 //! ```
 //!
 //! Open the printed URL in a browser and type a request. Ctrl-C stops it. If the session with
-//! the front model fails for good, the page says so in a message that stays, takes the input
-//! away and keeps showing the last screen until then.
+//! the front model fails for good or reaches the longest it may last, the page says so in a
+//! message that stays, takes the input away and keeps showing the last screen until then.
 
 mod cli;
 
 use std::error::Error;
 use std::process::ExitCode;
 
-use tabula_agent::{Runtime, TextProvider, Trouble, Writer, serve, session_config};
-use tabula_live::Provider;
+use tabula_agent::{Runtime, RuntimeError, TextProvider, Trouble, Writer, serve, session_config};
+use tabula_live::{LiveError, Provider};
 use tabula_model::claude::{Effort, PromptCache};
 use tabula_model::{ClaudeModel, ModelError};
 use tabula_shell::{Shell, ShellConfig};
@@ -81,7 +81,7 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
     let runtime = Runtime::new(session, shell.handle.clone(), lines, Writer::new(writer))
         .on_trouble(|trouble| {
             eprintln!("tabula: {trouble}");
-            if matches!(trouble, Trouble::SessionFailed { .. }) {
+            if matches!(trouble, Trouble::SessionEnded { .. }) {
                 eprintln!("tabula: the page keeps showing the last screen until this is stopped");
             }
         });
@@ -95,9 +95,9 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
             eprintln!("tabula: cannot wait for Ctrl-C, so stopping now: {error}");
         }
     };
-    // A session that failed was reported when it did.
+    // Why a session ended was reported when it did.
     Ok(match serve(runtime, shell, stop).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) | Err(RuntimeError::Session(LiveError::Expired)) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     })
 }
