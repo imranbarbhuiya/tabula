@@ -346,21 +346,20 @@ fn a_point_round_trips_through_its_pinned_json_form() {
     );
 }
 
+/// Every string between `start` and the `end` that follows it.
+fn words(source: &str, start: &str, end: &str) -> Vec<String> {
+    let (_, from) = source.split_once(start).unwrap();
+    let (list, _) = from.split_once(end).unwrap();
+    let words = list.split('"').skip(1).step_by(2);
+    words.map(str::to_owned).collect()
+}
+
 /// The page sends these words and a document is believed only in these, so the two lists have
 /// to be the same one.
 #[test]
 fn every_kind_and_colour_goes_by_the_word_the_page_has_for_it() {
     let page = include_str!("../page/surface.js");
-    let set = |name: &str| -> Vec<String> {
-        let start = page.find(&format!("const {name} = new Set([")).unwrap();
-        let list = page[start..].split_once('[').unwrap().1;
-        let list = list.split_once(']').unwrap().0;
-        list.split('"')
-            .skip(1)
-            .step_by(2)
-            .map(str::to_owned)
-            .collect()
-    };
+    let set = |name: &str| words(page, &format!("const {name} = new Set(["), "]");
     let kinds = [
         ElementKind::Heading,
         ElementKind::Text,
@@ -395,6 +394,19 @@ fn every_kind_and_colour_goes_by_the_word_the_page_has_for_it() {
     for (word, color) in set("COLORS").iter().zip(colors) {
         assert_eq!(*word, color.to_string());
     }
+
+    // What looks through a document inside its frame ranks every kind and names every colour,
+    // each in an order of its own.
+    let frame = include_str!("../page/surface.html");
+    let sorted = |mut words: Vec<String>| {
+        words.sort();
+        words.dedup();
+        words
+    };
+    let ranked = words(frame, "const WORTH = [", "]");
+    assert_eq!(sorted(ranked), sorted(set("KINDS")));
+    let named = words(frame, "const named = (color) => {", "};");
+    assert_eq!(sorted(named), sorted(set("COLORS")));
 }
 
 #[test]

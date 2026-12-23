@@ -28,7 +28,8 @@ const CHUNK_CAPACITY: usize = 32;
 
 /// The most that the changes to one document may come to, in characters: two of the longest a
 /// call can ask for. It bounds both the changes kept for a document and the changes one
-/// writer is asked to make to it.
+/// writer is asked to make to it. What counts is what the front model wrote, which it can make
+/// shorter, and not the few sentences added here about the one thing a change is meant for.
 const MAX_KEPT_CHANGE_CHARS: usize = 2 * MAX_BRIEF_CHARS;
 
 /// What joins a change to what was asked for before it.
@@ -148,11 +149,16 @@ impl fmt::Debug for Tell {
 /// may not suit its surface. A screen that changes size itself has nothing written again.
 ///
 /// What the person points at is kept until they say something, and goes to the session in the
-/// same [`Input::Text`] as the line that follows, ahead of it and wrapped in `<pointing>` tags.
+/// same [`Input::Text`] as the line that follows, ahead of it, wrapped in `<pointing>` tags and
+/// ended by a line break. A provider may give that back as what the person said: the passage is
+/// left out of the caption here, so that no provider has to know of it. The passage goes with
+/// every line for half a minute or until they point again, told as from before when it is not
+/// the first, so that it is still known what "this" is when a line was refused and forgotten.
 /// A click by itself asks for nothing and means little until something is said about it, so it
-/// makes the front model neither speak nor think, and a pointing that no line follows for half
-/// a minute is forgotten. An [`Input::Notice`] would not do, as the front model answers one of
-/// those as it arrives. The person sees what they hit from the shell, which marks it at once.
+/// makes the front model neither speak nor think, and a pointing is forgotten after half a
+/// minute whether or not a line has followed it. An [`Input::Notice`] would not do, as the front
+/// model answers one of those as it arrives. The person sees what they hit from the shell, which
+/// marks it at once.
 ///
 /// Every patch is written against the scene's current revision and applied by the one task
 /// that runs [`Runtime::run`], so none is ever stale.
@@ -163,7 +169,7 @@ pub struct Runtime {
     inputs: mpsc::Sender<Input>,
     events: mpsc::Receiver<Result<Event, LiveError>>,
     person: mpsc::Receiver<PersonInput>,
-    /// What the person has pointed at since they last said something.
+    /// What the person has pointed at of late.
     pointed: Pointed,
     /// What the session has not had room for yet, oldest first.
     waiting: VecDeque<Input>,
@@ -211,7 +217,27 @@ impl Document {
 #[derive(Debug, Clone)]
 struct Asked {
     brief: String,
-    changes: VecDeque<String>,
+    changes: VecDeque<Change>,
+}
+
+/// A change to a document.
+#[derive(Debug, Clone)]
+struct Change {
+    /// What the front model asked for.
+    brief: String,
+    /// Which one thing in the document it is meant for, in words for the writer, when it is
+    /// meant for one.
+    about: Option<String>,
+}
+
+impl Change {
+    /// The change as a writer is told it.
+    fn told(&self) -> String {
+        match &self.about {
+            Some(about) => format!("{}\n\n{about}", self.brief),
+            None => self.brief.clone(),
+        }
+    }
 }
 
 impl Asked {
@@ -222,7 +248,7 @@ impl Asked {
         }
     }
 
-    fn amend(&mut self, change: String) {
+    fn amend(&mut self, change: Change) {
         self.changes.push_back(change);
         while self.chars_of_changes() > MAX_KEPT_CHANGE_CHARS {
             self.changes.pop_front();
@@ -239,7 +265,7 @@ impl Asked {
         self.changes
             .iter()
             .fold(self.brief.clone(), |brief, change| {
-                brief + AFTERWARDS + change
+                brief + AFTERWARDS + &change.told()
             })
     }
 }
@@ -274,7 +300,7 @@ struct Job {
 #[derive(Debug, Clone, Default)]
 struct Changes {
     /// What the front model asked for, oldest first.
-    asked: Vec<String>,
+    asked: Vec<Change>,
     /// Whether the document is laid out again as well, in the words of [`REFIT`], because it
     /// is laid out for a shape that does not suit the one its surface has now. Nobody asks
     /// for this: it follows from the two shapes whenever a job is started. So it is not kept
@@ -287,8 +313,8 @@ impl Changes {
     /// The changes as a writer is told them. A refit is told once and last, however often
     /// the surface changed shape meanwhile: the shape the writer is told is the latest.
     fn brief(&self) -> String {
-        let refit = self.refit.then_some(REFIT);
-        let changes: Vec<&str> = self.asked.iter().map(String::as_str).chain(refit).collect();
+        let refit = self.refit.then(|| REFIT.to_owned());
+        let changes: Vec<String> = self.asked.iter().map(Change::told).chain(refit).collect();
         changes.join(AFTERWARDS)
     }
 
@@ -401,7 +427,9 @@ impl Runtime {
                             let line = self.pointed.go_with(line, &self.shell.view());
                             self.waiting.push_back(Input::Text(line));
                         }
-                        Some(PersonInput::Pointing(pointing)) => self.pointed.add(pointing),
+                        Some(PersonInput::Pointing(pointing)) => {
+                            self.pointed.add(pointing, &self.shell.view());
+                        }
                         None => break Ok(()),
                     }
                 }
@@ -536,12 +564,16 @@ impl Runtime {
                 brief,
                 element,
             } => {
-                let brief = match element {
-                    Some(element) => format!("{brief}\n\n{}", self.about(&id, element)?),
-                    None => brief,
-                };
-                self.revise(&id, mode, brief)?;
-                Ok(json!({ "status": "writing", "id": id, "screen": self.screen() }))
+                let (about, element) = element
+                    .map(|element| self.meant(&id, element))
+                    .transpose()?
+                    .unzip();
+                self.revise(&id, mode, Change { brief, about })?;
+                let mut result = json!({ "status": "writing", "id": id, "screen": self.screen() });
+                if let Some(element) = element {
+                    result["element"] = json!(element);
+                }
+                Ok(result)
             }
             Command::Arrange { ops } => {
                 let closed: Vec<SurfaceId> = ops
@@ -603,9 +635,9 @@ impl Runtime {
                 }))
             }
             Command::Look(Look::Near { place, within }) => {
-                let likeliest: Vec<String> = self
-                    .shell
-                    .view()
+                let view = self.shell.view();
+                let unreported = pointing::unreported_near(&view, place, within);
+                let likeliest: Vec<String> = view
                     .around(place, within)
                     .iter()
                     .map(|found| {
@@ -614,12 +646,16 @@ impl Runtime {
                         format!("{line}, on surface `{}`{only_near}", found.surface)
                     })
                     .collect();
-                let likeliest = if likeliest.is_empty() {
-                    json!(NOTHING_THERE)
-                } else {
-                    json!(likeliest)
+                let likeliest = match (likeliest.is_empty(), unreported.is_empty()) {
+                    (false, _) => json!(likeliest),
+                    (true, true) => json!(NOTHING_THERE),
+                    (true, false) => json!(NOT_KNOWN_YET),
                 };
-                Ok(json!({ "screen": self.screen(), "likeliest_first": likeliest }))
+                let mut result = json!({ "screen": self.screen(), "likeliest_first": likeliest });
+                if !unreported.is_empty() {
+                    result["not_known_yet"] = json!(unreported);
+                }
+                Ok(result)
             }
             Command::Highlight { element } => {
                 let view = self.shell.view();
@@ -660,18 +696,37 @@ impl Runtime {
         })
     }
 
-    /// Which thing in its document a change to a surface is about, in words for the writer.
-    fn about(&self, id: &SurfaceId, element: u64) -> Result<String, String> {
+    /// Which thing in its document a change to a surface is about, in words for the writer, and
+    /// as it is now in a line for the front model.
+    ///
+    /// Only a complete document has a thing in it to be about. Without one the writer is given
+    /// none, and words about a thing in it would leave it to guess at what it cannot see.
+    fn meant(&self, id: &SurfaceId, element: u64) -> Result<(String, String), String> {
         self.shown(id)?;
         let view = self.shell.view();
-        let (surface, element) = self.known(&view, element)?;
-        if surface.id != *id {
+        if let Some((surface, _)) = view.element(element)
+            && surface.id != *id
+        {
             return Err(format!(
-                "element: element {} is on surface `{}`, not on `{id}`. Nothing was changed.",
-                element.id, surface.id
+                "element: element {element} is on surface `{}`, not on `{id}`. Nothing was \
+                 changed.",
+                surface.id
             ));
         }
-        Ok(pointing::about(surface, element))
+        if self.whole(id).is_none() {
+            return Err(format!(
+                "element: surface `{id}` has no finished document to change one thing in. A \
+                 change now has the document written from its brief and what was asked for \
+                 since, by a writer that sees nothing of what is on screen. Nothing was changed. \
+                 Ask again without element, and name the thing in the brief by what it says or \
+                 how it looks."
+            ));
+        }
+        let (surface, element) = self.known(&view, element)?;
+        Ok((
+            pointing::about(surface, element),
+            pointing::in_a_line(element),
+        ))
     }
 
     /// The surface with this id and the document it shows, as far as that has come.
@@ -809,20 +864,20 @@ impl Runtime {
     /// off now was still to change in it, and with a fitting if that document is laid out for
     /// a shape that does not suit the surface. Without a complete document, the amendment
     /// joins what was asked for so far and the document is written from all of it.
-    fn revise(&mut self, id: &SurfaceId, mode: Mode, brief: String) -> Result<(), String> {
+    fn revise(&mut self, id: &SurfaceId, mode: Mode, change: Change) -> Result<(), String> {
         let (surface, _) = self.shown(id)?;
         let Some(document) = self.documents.get(id) else {
             return Err(self.unknown(id));
         };
         if mode == Mode::Replace {
-            self.write(id, Asked::new(brief), None);
+            self.write(id, Asked::new(change.brief), None);
             return Ok(());
         }
 
         let refit = !document.suits(&surface.placement);
         let mut asked = document.asked.clone();
         let amendment = self.whole(id).map(|mut amendment| {
-            amendment.changes.asked.push(brief.clone());
+            amendment.changes.asked.push(change.clone());
             amendment.changes.refit = refit;
             amendment
         });
@@ -842,7 +897,7 @@ impl Runtime {
             // The document is written from everything that was asked for so far, and none of
             // that may go missing.
             None => {
-                let length = asked.chars_of_changes() + brief.chars().count();
+                let length = asked.chars_of_changes() + change.brief.chars().count();
                 if length > MAX_KEPT_CHANGE_CHARS {
                     return Err(format!(
                         "brief: surface `{id}` has no finished document to make a change to, so \
@@ -854,7 +909,7 @@ impl Runtime {
                 }
             }
         }
-        asked.amend(brief);
+        asked.amend(change);
         self.write(id, asked, amendment);
         Ok(())
     }
@@ -1387,11 +1442,11 @@ fn ask_for_less() -> String {
     )
 }
 
-/// How long changes are together, in characters.
-fn chars_of<'a>(changes: impl IntoIterator<Item = &'a String>) -> usize {
+/// How long changes are together, in characters, as the front model wrote them.
+fn chars_of<'a>(changes: impl IntoIterator<Item = &'a Change>) -> usize {
     changes
         .into_iter()
-        .map(|change| change.chars().count())
+        .map(|change| change.brief.chars().count())
         .sum()
 }
 
@@ -1442,6 +1497,13 @@ mod tests {
 
     use super::*;
 
+    fn change(brief: impl Into<String>) -> Change {
+        Change {
+            brief: brief.into(),
+            about: None,
+        }
+    }
+
     fn sized(w: f64, h: f64) -> Size {
         Size::of(&Placement::Region(Region::new(0.0, 0.0, w, h).unwrap()))
     }
@@ -1488,7 +1550,7 @@ mod tests {
     #[test]
     fn a_refit_is_told_once_and_after_what_was_asked_for() {
         let mut changes = Changes {
-            asked: vec!["Make the heading green.".to_owned()],
+            asked: vec![change("Make the heading green.")],
             refit: true,
         };
 
@@ -1506,8 +1568,8 @@ mod tests {
     #[test]
     fn what_was_asked_for_is_the_brief_and_then_every_change_in_order() {
         let mut asked = Asked::new("Five steps for a pot of tea.".to_owned());
-        asked.amend("Make the heading green.".to_owned());
-        asked.amend("Add a sixth step.".to_owned());
+        asked.amend(change("Make the heading green."));
+        asked.amend(change("Add a sixth step."));
 
         assert_eq!(
             asked.brief(),
@@ -1521,10 +1583,10 @@ mod tests {
     fn the_oldest_changes_are_forgotten_once_they_outgrow_what_is_kept() {
         let mut asked = Asked::new("Five steps for a pot of tea.".to_owned());
         for number in 0..100 {
-            asked.amend(format!(
+            asked.amend(change(format!(
                 "Change {number}: {}",
                 "x".repeat(MAX_BRIEF_CHARS - 20)
-            ));
+            )));
         }
 
         let brief = asked.brief();

@@ -229,9 +229,11 @@ fn calls(words: &str, calls: Vec<(&str, Value)>) -> Vec<StreamItem> {
 /// at with a change to that step.
 struct CannedFront(Mutex<VecDeque<Vec<StreamItem>>>);
 
-/// The number of the element a line was typed about, when it is on the guide.
+/// The number of the element that was pointed at just before a line, when it is on the guide.
+/// One that an earlier line was about is told again with the next, which may not be about it.
 fn element_meant(news: &str) -> Option<u64> {
-    let (_, element) = news.split_once("(element ")?;
+    let pointed_at = news.strip_prefix("<pointing>Just before")?;
+    let (_, element) = pointed_at.split_once("(element ")?;
     let (number, rest) = element.split_once(' ')?;
     let on_the_guide = rest.starts_with("on surface `guide`");
     number.parse().ok().filter(|_| on_the_guide)

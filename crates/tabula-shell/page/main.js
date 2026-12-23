@@ -30,6 +30,8 @@ const stage = new Stage(
 const pointer = new Pointer(stageArea, {
   aim: (target) => stage.refresh(target),
   point(place) {
+    // The place is looked up among what the server was told last.
+    stage.reportHeld();
     connection.send({ type: "point", ...place });
     // A surface that was given the keyboard keeps it, and the text line has it otherwise.
     if (!(document.activeElement instanceof HTMLIFrameElement)) textLine.focus();

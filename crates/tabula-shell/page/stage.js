@@ -140,6 +140,11 @@ export class Stage {
     this.#entries.find((entry) => entry.view?.box === box)?.view?.refresh();
   }
 
+  /** Reports what any surface draws that is news and waits for its time to be reported. */
+  reportHeld() {
+    for (const entry of this.#entries) entry.view?.reportHeld();
+  }
+
   /**
    * Marks a part of a surface, unless the surface has gone.
    *

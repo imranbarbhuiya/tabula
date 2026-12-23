@@ -98,7 +98,8 @@ pub enum ServerMessage<'a> {
     },
     /// Draws attention to a part of a surface for a moment. The page draws it on top of the
     /// surface's document, which has no part in it, and lets it fade. It goes with the surface
-    /// and with the document it was drawn over, and a surface that lies on top hides it. A page that connects later is not sent it.
+    /// and with the document it was drawn over, and a surface that lies on top hides it. A page
+    /// that connects later is not sent it.
     Highlight {
         /// Who is pointing. What the person pointed at themselves is marked briefly, and what
         /// the model points out stays for as long as it takes to say a sentence about it.

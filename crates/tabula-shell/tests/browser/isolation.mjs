@@ -221,7 +221,7 @@ export async function isolation({ context, report, binary, shot }) {
         const decoy = await (await s.page.$("#decoy")).contentFrame();
         await probe.frame.evaluate(() => {
           const { port1, port2 } = new MessageChannel();
-          parent.frames[2].postMessage(null, "*", [port2]);
+          parent.frames[2].postMessage(null, "*", [port2, new MessageChannel().port2]);
           port1.postMessage("<h1 id=injected>injected by a surface</h1>");
           parent.frames[1].postMessage("<h1 id=injected>injected by a surface</h1>", "*");
         });
@@ -232,10 +232,10 @@ export async function isolation({ context, report, binary, shot }) {
           decoy: await decoy.evaluate(() => document.getElementById("injected") !== null),
           neighbour: await neighbour.frame.evaluate(() => document.getElementById("injected") !== null),
         };
-        // The same port handed over by the shell page must work, or the above proves nothing.
+        // The same ports handed over by the shell page must work, or the above proves nothing.
         await s.page.evaluate(() => {
           const { port1, port2 } = new MessageChannel();
-          document.getElementById("decoy").contentWindow.postMessage(null, "*", [port2]);
+          document.getElementById("decoy").contentWindow.postMessage(null, "*", [port2, new MessageChannel().port2]);
           port1.postMessage("<h1 id=injected>written by the shell</h1>");
         });
         await decoy.waitForFunction(() => document.getElementById("injected") !== null);

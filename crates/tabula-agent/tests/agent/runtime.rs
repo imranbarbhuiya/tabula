@@ -4296,10 +4296,71 @@ async fn a_click_goes_with_the_line_after_it_as_one_turn_and_is_no_turn_by_itsel
         )]
     );
 
-    // It was about that line. The next one stands alone.
+    // The next line has it as something from before, for when the first was refused.
     page.type_line("and bolder").await;
     page.hears(Speaker::Model, "Bolder too.").await;
-    assert_eq!(news(&front.requests()[4]), "and bolder");
+    assert!(page.was_said(Speaker::User, "and bolder"));
+    assert_eq!(
+        news(&front.requests()[4]),
+        "<pointing>Some time before saying this, and before an earlier line, the person pointed \
+         at list item \"Warm\" (element 4 on surface `guide`), at x 0.30, y 0.60 of the screen. \
+         It is inside card \"Boil · Warm\" (element 2). This line may be about something \
+         else.</pointing>\nand bolder"
+    );
+}
+
+#[tokio::test]
+async fn a_line_said_again_after_a_refusal_still_has_what_was_pointed_at() {
+    let front = after_the_guide([vec![finish(StopReason::Refusal)], says("Bigger it is.")]);
+    let writer = Paced::default();
+    let pen = writer.response();
+    let mut stage = Stage::start(front.clone(), writer).await;
+    guide_on_screen(&mut stage, &front, pen).await;
+    let page = &mut stage.page;
+
+    page.click(0.3, 0.6).await;
+    page.type_line("make this bigger").await;
+    page.hears(Speaker::Model, "I can't help with that.").await;
+    page.type_line("give this one larger letters").await;
+    page.hears(Speaker::Model, "Bigger it is.").await;
+
+    let request = front.requests().pop().unwrap();
+    let told: String = request.messages.iter().map(text_of).collect();
+    assert!(!told.contains("make this bigger"), "it was forgotten");
+    assert!(
+        news(&request).contains("pointed at list item \"Warm\" (element 4 on surface `guide`)"),
+        "{}",
+        news(&request)
+    );
+}
+
+#[tokio::test]
+async fn a_line_that_comes_back_with_its_passage_is_captioned_as_what_was_said() {
+    let mut session = ByHand::start(Paced::default()).await;
+    session.page.click(0.3, 0.6).await;
+    session.page.type_line("put it here").await;
+    let Input::Text(line) = session.next_input().await else {
+        panic!("a line is sent as text");
+    };
+    assert!(line.starts_with("<pointing>"), "{line}");
+
+    // As a provider gives it back that transcribes whatever goes in, a few letters at a time.
+    let letters: Vec<char> = line.chars().collect();
+    let mut pieces = letters.chunks(7).peekable();
+    while let Some(piece) = pieces.next() {
+        session
+            .emit(Event::Transcript {
+                speaker: tabula_live::Speaker::User,
+                text: piece.iter().collect(),
+                is_final: pieces.peek().is_none(),
+            })
+            .await;
+    }
+
+    session.page.hears(Speaker::User, "put it here").await;
+    for caption in &session.page.captions {
+        assert!("put it here".starts_with(&caption.text), "{caption:?}");
+    }
 }
 
 #[tokio::test]
@@ -4339,9 +4400,9 @@ async fn what_was_clicked_is_told_as_gone_when_its_document_has_been_replaced_si
 
     assert_eq!(
         news(front.requests().last().unwrap()),
-        "<pointing>Just before saying this, the person pointed at list item \"Warm\", at x 0.30, \
-         y 0.60 of the screen. That has changed or gone from the screen since.</pointing>\nthis \
-         one"
+        "<pointing>Just before saying this, the person pointed at list item \"Warm\" on surface \
+         `guide`, at x 0.30, y 0.60 of the screen. That has changed or gone from the screen \
+         since.</pointing>\nthis one"
     );
 }
 
@@ -4360,6 +4421,11 @@ async fn a_rough_place_is_looked_at_and_the_likeliest_element_there_is_pointed_o
                 json!({ "near": { "x": 0.95, "y": 0.95 } }),
             ),
             call("call_4", "look", json!({ "id": "guide" })),
+            call(
+                "call_beside",
+                "look",
+                json!({ "near": { "x": 0.3, "y": 0.24, "within": 0 } }),
+            ),
             finish(StopReason::ToolUse),
         ],
         vec![
@@ -4402,6 +4468,18 @@ async fn a_rough_place_is_looked_at_and_the_likeliest_element_there_is_pointed_o
             "4: list item \"Warm\", middle, inside 2",
         ])
     );
+
+    assert_eq!(
+        looks[3].0["likeliest_first"],
+        json!([
+            "1: heading \"A pot of tea\", top left, on surface `guide`, near that place",
+            "2: card \"Boil · Warm\", middle, on surface `guide`, near that place",
+            "3: list item \"Boil\", green, middle, on surface `guide`, near that place",
+        ])
+    );
+    for look in &looks {
+        assert_eq!(look.0.get("not_known_yet"), None);
+    }
 
     let marked = results(&front.requests()[5]);
     assert_eq!(
@@ -4470,6 +4548,310 @@ async fn an_element_under_another_surface_is_not_pointed_out() {
     assert!(page.highlights.is_empty());
 }
 
+/// What the writer is told of the step "Warm" of [`guide_drawn`].
+const ABOUT_WARM: &str = "This change is about one thing in the document: the list item \"Warm\", \
+    at the middle of the surface. It comes after the list item \"Boil\". It is inside the card \
+    \"Boil · Warm\". The words in quotes are as drawn now, so where a script writes them the \
+    document itself may say something else. A · stands where one piece of text ends and the next \
+    begins. Unless the change says otherwise, change that one alone. The others like it stay as \
+    they are, apart from any other change asked for here.";
+
+/// What the writer is told of the step "Boil" of [`guide_drawn`].
+const ABOUT_BOIL: &str = "This change is about one thing in the document: the list item \"Boil\", \
+    which looks green, at the middle of the surface. It comes after the heading \"A pot of tea\" \
+    and before the list item \"Warm\". It is inside the card \"Boil · Warm\". The words in quotes \
+    are as drawn now, so where a script writes them the document itself may say something else. A \
+    · stands where one piece of text ends and the next begins. Unless the change says otherwise, \
+    change that one alone. The others like it stay as they are, apart from any other change asked \
+    for here.";
+
+fn amend_element(call_id: &str, change: &str, element: u64) -> StreamItem {
+    call(
+        call_id,
+        "revise_surface",
+        json!({ "id": "guide", "mode": "amend", "brief": change, "element": element }),
+    )
+}
+
+/// The refusal of a change to one element of a guide that has no finished document.
+fn nothing_to_change_one_thing_in() -> (Value, bool) {
+    (
+        json!({
+            "error": "element: surface `guide` has no finished document to change one thing in. A \
+                      change now has the document written from its brief and what was asked for \
+                      since, by a writer that sees nothing of what is on screen. Nothing was \
+                      changed. Ask again without element, and name the thing in the brief by what \
+                      it says or how it looks."
+        }),
+        true,
+    )
+}
+
+#[tokio::test]
+async fn an_element_of_a_first_document_that_is_still_being_written_is_refused() {
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says("One moment."),
+        vec![
+            amend_element("call_2", "Make this one red.", 4),
+            finish(StopReason::ToolUse),
+        ],
+        says("In a moment."),
+    ]);
+    let writer = Paced::default();
+    let pen = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+    page.type_line("show me how to make tea").await;
+    page.hears(Speaker::Model, "One moment.").await;
+    pen.write(GUIDE_START).await;
+    page.until("the document to start", |page| {
+        page.is_writing("guide", GUIDE_START)
+    })
+    .await;
+    page.report_stage(1600, 900).await;
+    page.draws("guide", guide_drawn()).await;
+    known(&stage.shell, "guide", 4).await;
+
+    page.type_line("make this one red").await;
+    page.hears(Speaker::Model, "In a moment.").await;
+
+    assert_eq!(
+        results(&front.requests()[3]),
+        [nothing_to_change_one_thing_in()]
+    );
+    nothing_more_is_written(&writer, 1).await;
+    assert!(page.is_writing("guide", GUIDE_START), "it is written on");
+}
+
+#[tokio::test]
+async fn an_element_of_a_document_that_is_being_replaced_is_refused() {
+    let front = after_the_guide([
+        vec![
+            call(
+                "call_2",
+                "revise_surface",
+                json!({ "id": "guide", "mode": "replace", "brief": "A timer." }),
+            ),
+            finish(StopReason::ToolUse),
+        ],
+        says("A timer, then."),
+        vec![
+            amend_element("call_3", "Make this one red.", 4),
+            finish(StopReason::ToolUse),
+        ],
+        says("That is about to go."),
+    ]);
+    let writer = Paced::default();
+    let (guide, _timer) = (writer.response(), writer.response());
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    guide_on_screen(&mut stage, &front, guide).await;
+    let page = &mut stage.page;
+    page.type_line("a timer instead").await;
+    page.hears(Speaker::Model, "A timer, then.").await;
+    eventually("the writer of the timer to be asked", || {
+        writer.requests().len() == 2
+    })
+    .await;
+
+    page.type_line("make this one red").await;
+    page.hears(Speaker::Model, "That is about to go.").await;
+
+    assert_eq!(
+        results(front.requests().last().unwrap()),
+        [nothing_to_change_one_thing_in()]
+    );
+    nothing_more_is_written(&writer, 2).await;
+}
+
+#[tokio::test]
+async fn an_element_of_a_failed_surface_is_refused() {
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says_nothing(),
+        says("That did not work."),
+        vec![
+            amend_element("call_2", "Make this one red.", 1),
+            finish(StopReason::ToolUse),
+        ],
+        says("There is nothing to change yet."),
+    ]);
+    let writer = Paced::default();
+    let pen = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+    page.type_line("show me how to make tea").await;
+    pen.write(GUIDE_START).await;
+    page.until("the document to start", |page| {
+        page.is_writing("guide", GUIDE_START)
+    })
+    .await;
+    pen.fail(overloaded()).await;
+    page.hears(Speaker::Model, "That did not work.").await;
+    page.report_stage(1600, 900).await;
+    let note = "This could not be written.";
+    page.draws(
+        "guide",
+        vec![drawn(1, ElementKind::Text, note, (0.3, 0.45, 0.4, 0.1))],
+    )
+    .await;
+    known(&stage.shell, "guide", 1).await;
+
+    page.type_line("make this one red").await;
+    page.hears(Speaker::Model, "There is nothing to change yet.")
+        .await;
+
+    assert_eq!(
+        results(&front.requests()[4]),
+        [nothing_to_change_one_thing_in()]
+    );
+    nothing_more_is_written(&writer, 1).await;
+}
+
+/// Two changes of the longest length there is are as many as may wait, and what the writer is
+/// told of the thing each is about takes nothing from that.
+#[tokio::test]
+async fn two_changes_about_two_elements_reach_one_writer_each_with_what_it_is_about() {
+    let front = after_the_guide([
+        vec![
+            amend_element("call_2", &longest_change(1), 4),
+            amend_element("call_3", &longest_change(2), 3),
+            finish(StopReason::ToolUse),
+        ],
+        says("Both are on their way."),
+    ]);
+    let writer = Paced::answering_every_request();
+    let guide = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    guide_on_screen(&mut stage, &front, guide).await;
+    let page = &mut stage.page;
+
+    page.type_line("this one red and that one blue").await;
+    page.hears(Speaker::Model, "Both are on their way.").await;
+
+    let answered = results(&front.requests()[4]);
+    assert_eq!(answered[0].0["element"], "4: list item \"Warm\", middle");
+    assert_eq!(
+        answered[1].0["element"],
+        "3: list item \"Boil\", green, middle"
+    );
+    let both = format!(
+        "<current_document>\n{GUIDE}\n</current_document>\n\nChange to make:\n{}\n\n\
+         {ABOUT_WARM}\n\nA change asked for afterwards: {}\n\n{ABOUT_BOIL}",
+        longest_change(1),
+        longest_change(2)
+    );
+    the_writing_left(&writer, 1, &both).await;
+}
+
+#[tokio::test]
+async fn an_element_that_reads_something_else_by_now_is_told_with_both() {
+    let front = after_the_guide([
+        vec![
+            amend_element("call_2", "Make this one red.", 4),
+            finish(StopReason::ToolUse),
+        ],
+        says("Red it is."),
+    ]);
+    let writer = Paced::default();
+    let (guide, _change) = (writer.response(), writer.response());
+    let mut stage = Stage::start(front.clone(), writer).await;
+    guide_on_screen(&mut stage, &front, guide).await;
+    let page = &mut stage.page;
+    page.click(0.3, 0.6).await;
+    page.until("the step to be marked", |page| !page.highlights.is_empty())
+        .await;
+
+    // The document pages on within the elements it has.
+    let mut turned = guide_drawn();
+    turned[3].label = "Drink".to_owned();
+    page.draws("guide", turned).await;
+    let shell = &stage.shell;
+    eventually("the page to turn", || {
+        let view = shell.handle.view();
+        view.element(4).is_some_and(|(_, now)| now.label == "Drink")
+    })
+    .await;
+    page.type_line("make this red").await;
+    page.hears(Speaker::Model, "Red it is.").await;
+
+    let told = news(&front.requests()[3]);
+    assert!(
+        told.contains(
+            "pointed at list item \"Warm\" (element 4 on surface `guide`, which now reads \
+             \"Drink\"), at x 0.30, y 0.60 of the screen."
+        ),
+        "{told}"
+    );
+    assert_eq!(
+        results(&front.requests()[4])[0].0["element"],
+        "4: list item \"Drink\", middle"
+    );
+}
+
+#[tokio::test]
+async fn what_no_page_has_reported_yet_is_told_as_not_known_and_not_as_empty() {
+    const NOT_KNOWN_YET: &str = "not known yet, as this has only just been put on screen or no \
+        screen is connected. Look again in a moment.";
+    let near = |call_id: &str, x: f64| {
+        call(
+            call_id,
+            "look",
+            json!({ "near": { "x": x, "y": 0.6, "within": 0.1 } }),
+        )
+    };
+    let front = after_the_guide([
+        vec![
+            near("call_2", 0.3),
+            open("call_3", "timer", "Timer", region(0.6, 0.0, 0.4, 1.0)),
+            near("call_4", 0.65),
+            near("call_5", 0.9),
+            finish(StopReason::ToolUse),
+        ],
+        says("Which one?"),
+    ]);
+    let writer = Paced::default();
+    let (guide, _timer) = (writer.response(), writer.response());
+    let mut stage = Stage::start(front.clone(), writer).await;
+    guide_on_screen(&mut stage, &front, guide).await;
+    let page = &mut stage.page;
+
+    page.type_line("a timer on the right").await;
+    page.hears(Speaker::Model, "Which one?").await;
+
+    let looks = results(&front.requests()[4]);
+    assert_eq!(looks[0].0.get("not_known_yet"), None);
+    assert_eq!(
+        looks[2].0["likeliest_first"][0],
+        "2: card \"Boil · Warm\", middle, on surface `guide`"
+    );
+    assert_eq!(looks[2].0["not_known_yet"], json!(["timer"]));
+    assert_eq!(looks[3].0["likeliest_first"], NOT_KNOWN_YET);
+    assert_eq!(looks[3].0["not_known_yet"], json!(["timer"]));
+}
+
+#[tokio::test]
+async fn a_click_on_a_surface_no_page_has_reported_is_not_told_as_a_click_on_nothing() {
+    let front = after_the_guide([says("Which one?")]);
+    let writer = Paced::default();
+    let pen = writer.response();
+    let mut stage = Stage::start(front.clone(), writer).await;
+    guide_written(&mut stage.page, &front, pen).await;
+    let page = &mut stage.page;
+    page.report_stage(1600, 900).await;
+
+    page.click(0.3, 0.6).await;
+    page.type_line("make this red").await;
+    page.hears(Speaker::Model, "Which one?").await;
+
+    assert_eq!(
+        news(&front.requests()[3]),
+        "<pointing>Just before saying this, the person pointed at x 0.30, y 0.60 of the screen, \
+         on surface `guide`. What is drawn there was not known yet at that moment. Use look near \
+         that place to learn what is there now.</pointing>\nmake this red"
+    );
+}
+
 #[tokio::test]
 async fn a_change_about_an_element_tells_the_writer_which_thing_is_meant() {
     let revise = |call_id: &str, surface: &str, element: u64| {
@@ -4525,6 +4907,7 @@ async fn a_change_about_an_element_tells_the_writer_which_thing_is_meant() {
         "element: element 4 is on surface `guide`, not on `timer`. Nothing was changed."
     );
     assert_eq!(second[1].0["status"], "writing");
+    assert_eq!(second[1].0["element"], "4: list item \"Warm\", middle");
 
     eventually("the writer of the change to be asked", || {
         writer.requests().len() == 3
@@ -4532,13 +4915,9 @@ async fn a_change_about_an_element_tells_the_writer_which_thing_is_meant() {
     .await;
     let asked_for = news(&writer.requests()[2]);
     assert!(
-        asked_for.ends_with(
-            "Change to make:\nMake this one red.\n\nThis change is about one thing in the \
-             document: the list item \"Warm\", at the middle of the surface. It comes after the \
-             list item \"Boil\". It is inside the card \"Boil · Warm\". A · stands where one piece \
-             of text ends and the next begins. Change that one, and leave the others like it as \
-             they are."
-        ),
+        asked_for.ends_with(&format!(
+            "Change to make:\nMake this one red.\n\n{ABOUT_WARM}"
+        )),
         "{asked_for}"
     );
     assert!(

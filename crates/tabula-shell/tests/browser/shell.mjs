@@ -21,6 +21,8 @@ function instrument() {
   if (window !== top) {
     window.__timeline = [];
     let last = "";
+    // A document may take these names for things of its own.
+    const { Date, JSON, requestAnimationFrame } = window;
     // The timeline is of the document that is written into the frame, not of the page the
     // frame loads first, so it starts over when the document is opened for writing.
     const open = Document.prototype.open;
@@ -112,6 +114,28 @@ export async function newContext(browser, errors) {
   await context.addInitScript(instrument);
   context.on("weberror", (webError) => errors.push(String(webError.error()?.stack ?? webError.error())));
   return context;
+}
+
+/**
+ * Leaves the port that a surface's frame speaks to the page on as `__port` in the frame, once
+ * the frame has said something. A document may find a way to it or not. These checks are of what
+ * the page makes of one that has.
+ */
+export function tapped(page) {
+  return page.addInitScript(() => {
+    if (window === top) return;
+    const { postMessage } = MessagePort.prototype;
+    MessagePort.prototype.postMessage = function (...said) {
+      window.__port ??= this;
+      return postMessage.apply(this, said);
+    };
+    /** A report of one heading that fills the document, and `more` that is no element. */
+    window.__say = (label, more = 0) => {
+      const [width, height] = [innerWidth, innerHeight];
+      const element = { id: 1, kind: "heading", label, x: 0, y: 0, w: width, h: height };
+      window.__port.postMessage({ width, height, elements: [element, ...Array.from({ length: more }, (_, n) => ({ n }))] });
+    };
+  });
 }
 
 /** Opens the shell page and waits until its socket is connected. */

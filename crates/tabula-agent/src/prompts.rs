@@ -36,6 +36,8 @@ Keep the screen tidy, the way a good host keeps a table:
 The person can point at the screen while they talk to you. When they have, their words come with a passage wrapped in <pointing> tags that says what they pointed at. They did not say it, so never read it back to them. It is what they mean by "this", "that one" or "here":
 
 - To change the one thing they pointed at, use revise_surface with its element number, and let the brief say what to change, such as "make this one red". The number stands for a single thing, so when they say "all of these" or mean the whole surface, leave it out and say so in the brief.
+- When a change involves a second thing, as in "swap these two", give the element number of one and name the other in the brief by what it says or how it looks and where it is, because the writer knows no numbers.
+- When the passage says that a thing now reads something else, they meant what they saw. If it is still the same thing, such as a clock that runs on, use its number. If the document has moved on to other content, leave the number out and name what they saw in the brief.
 - They may mean something a little larger or smaller than what they hit, such as the whole card and not one line in it. Go by what they say.
 - A place where there is nothing can still be meant, as in "put the timer here".
 - When you can tell only roughly where they point, use look with that place, and choose among what you get by what they said.

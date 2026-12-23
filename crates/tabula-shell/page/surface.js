@@ -10,20 +10,30 @@
  */
 
 /**
+ * What a document last said it draws, measured in a frame of this size, with every box in pixels
+ * of it.
+ *
+ * @typedef {{id: number, kind: string, label: string, color?: string} & Bounds} Said
+ * @typedef {{width: number, height: number, elements: Said[]}} Word
+ */
+
+/**
  * One document of a surface, in a frame of its own.
  *
  * @typedef {object} Frame
  * @property {HTMLIFrameElement} element
  * @property {MessagePort} port Carries html into the frame, and the document's word back.
+ * @property {MessagePort} exit Carries nothing but that the document leaves the frame.
  * @property {string} html Everything written to the document so far.
  * @property {boolean} streaming Whether the document is still open, so it takes more html.
  * @property {number} loaded When the frame was created, on the clock of `performance.now()`.
  * @property {boolean} lost Whether the document has left the frame by navigating it.
  * @property {number} overdue The timer that shows the frame without its document's word, or 0.
  * @property {number} reloading The timer that loads the lost document again, or 0.
- * @property {unknown} drawn What the document last said it draws, as it said it.
- * @property {number} counted When the messages in `heard` began to be counted.
+ * @property {Word | null} drawn What the document last said it draws.
+ * @property {number} counted When `heard` and `reading` began to be counted.
  * @property {number} heard How many messages the document has sent since then.
+ * @property {number} reading How long it has taken to read them, in milliseconds.
  */
 
 /**
@@ -39,10 +49,12 @@ const RELOAD_INTERVAL_MS = 1000;
 const REPORT_INTERVAL_MS = 500;
 
 /**
- * More messages than this in a second and a document is no longer listened to. One that leaves
- * its messages to the frame's own script sends a handful.
+ * More messages than this in a second, or messages that take longer than this to read, and a
+ * document is no longer listened to. One that leaves its messages to the frame's own script
+ * sends a handful, which take a few milliseconds.
  */
 const MOST_MESSAGES = 100;
+const MOST_READING_MS = 100;
 
 /** The most of a report that is passed on, whatever the document says. */
 const MOST_ELEMENTS = 64;
@@ -115,6 +127,10 @@ export class WebSurface {
   /** @param {Placement} placement */
   place(placement) {
     const { x, y, w, h } = placement.kind === "region" ? placement : { x: 0, y: 0, w: 1, h: 1 };
+    const was = this.#area;
+    // The server drops a report of a place the surface has left, so even one that reads just
+    // like the last is news once the surface has been elsewhere.
+    if (x !== was.x || y !== was.y || w !== was.w || h !== was.h) this.#reported = null;
     this.#area = { x, y, w, h };
     const { style } = this.box;
     style.left = `${x * 100}%`;
@@ -154,6 +170,11 @@ export class WebSurface {
   refresh() {
     this.#asked = true;
     this.#shown.port.postMessage(true);
+  }
+
+  /** Reports at once what waits for its time to be reported. */
+  reportHeld() {
+    if (this.#reporting !== 0) this.#tell(true);
   }
 
   /** Reports what the document draws although it may have been reported before. */
@@ -266,10 +287,12 @@ export class WebSurface {
     element.src = "/surface";
 
     const { port1, port2 } = new MessageChannel();
+    const exit = new MessageChannel();
     /** @type {Frame} */
     const frame = {
       element,
       port: port1,
+      exit: exit.port1,
       html,
       streaming,
       loaded: performance.now(),
@@ -279,34 +302,36 @@ export class WebSurface {
       drawn: null,
       counted: performance.now(),
       heard: 0,
+      reading: 0,
     };
-    // The frame's origin is opaque, so no narrower target than "*" would deliver the port. Only
+    // The frame's origin is opaque, so no narrower target than "*" would deliver the ports. Only
     // the first load is the frame's own page: the document that is then written into it fires
     // another when it is complete.
-    element.addEventListener("load", () => element.contentWindow?.postMessage(null, "*", [port2]), {
-      once: true,
-    });
+    element.addEventListener(
+      "load",
+      () => element.contentWindow?.postMessage(null, "*", [port2, exit.port2]),
+      { once: true },
+    );
     // Whatever arrives here may have been sent by the document's scripts, so it is acted on
     // only where the document could have brought the same about by itself.
-    port1.onmessage = ({ data }) => {
-      const now = performance.now();
-      if (now - frame.counted > 1000) {
-        frame.counted = now;
+    port1.onmessage = (event) => {
+      const started = performance.now();
+      if (started - frame.counted > 1000) {
+        frame.counted = started;
         frame.heard = 0;
+        frame.reading = 0;
       }
       frame.heard += 1;
-      if (frame.heard > MOST_MESSAGES) {
-        port1.close();
-        return;
-      }
-      if (data === "painted") {
-        this.#reveal(frame);
-      } else if (data === "unloading") {
-        this.#lose(frame);
-      } else if (Array.isArray(data?.elements)) {
-        frame.drawn = data;
-        this.#tell();
-      }
+      // The browser takes a message apart when its data is first asked for, and what is no
+      // longer listened to costs it nothing more.
+      this.#hear(frame, event.data);
+      frame.reading += performance.now() - started;
+      // The port stays open, because the document may still be on its way into the frame.
+      if (frame.heard > MOST_MESSAGES || frame.reading > MOST_READING_MS) port1.onmessage = null;
+    };
+    exit.port1.onmessage = () => {
+      exit.port1.close();
+      this.#lose(frame);
     };
 
     this.box.append(element);
@@ -316,22 +341,40 @@ export class WebSurface {
   }
 
   /**
+   * @param {Frame} frame
+   * @param {unknown} said
+   */
+  #hear(frame, said) {
+    if (said === "painted") {
+      this.#reveal(frame);
+      return;
+    }
+    const drawn = word(said);
+    if (!drawn) return;
+    frame.drawn = drawn;
+    this.#tell();
+  }
+
+  /**
    * Reports what the document on screen draws, if that is news, at once or when the last report
    * is long enough ago. Nothing is said while a new document is on its way: the one on screen is
    * no longer the surface's, and the new one is not to be seen yet.
+   *
+   * @param {boolean} [now] Whether it is reported whenever the last report was.
    */
-  #tell() {
+  #tell(now = false) {
     const frame = this.#shown;
     if (!frame || frame !== this.#live || frame.lost || frame.drawn === null) return;
+    const { drawn } = frame;
     const rest = this.#reportedAt + REPORT_INTERVAL_MS - performance.now();
-    if (rest > 0 && !this.#asked) {
+    if (rest > 0 && !this.#asked && !now) {
       this.#reporting ||= setTimeout(() => {
         this.#reporting = 0;
         this.#tell();
       }, rest);
       return;
     }
-    const elements = this.#elements(frame);
+    const elements = this.#placed(frame.element, drawn);
     if (elements === null) return;
     const said = JSON.stringify(elements);
     if (said === this.#reported) return;
@@ -342,37 +385,28 @@ export class WebSurface {
   }
 
   /**
-   * What a document says it draws, as far as that can be so: a bounded number of things, each of
-   * a known kind, with a short label and a box that lies on the surface. Null when it was
-   * measured at a size the frame no longer has, since the document then measures again.
+   * What a document said it draws, each of it once and with the part of its box that lies on the
+   * surface. Null when it was measured at a size the frame no longer has, since the document then
+   * measures again.
    *
-   * @param {Frame} frame
+   * @param {HTMLIFrameElement} frame
+   * @param {Word} said
    * @returns {Drawn[] | null}
    */
-  #elements({ element: { clientWidth, clientHeight }, drawn }) {
-    const { width, height, elements } = /** @type {any} */ (drawn);
-    if (!(Math.abs(width - clientWidth) <= 1 && Math.abs(height - clientHeight) <= 1)) return null;
+  #placed({ clientWidth, clientHeight }, { width, height, elements }) {
+    if (Math.abs(width - clientWidth) > 1 || Math.abs(height - clientHeight) > 1) return null;
     const { x: left, y: top, w: across, h: down } = this.#area;
     const taken = new Set();
-    const believed = [];
-    for (const said of elements.slice(0, MOST_ELEMENTS)) {
-      const { id, kind, label, color, x, y, w, h } = said ?? {};
-      if (!Number.isSafeInteger(id) || id < 0 || taken.has(id)) continue;
-      if (!KINDS.has(kind) || typeof label !== "string") continue;
-      if (![x, y, w, h].every(Number.isFinite)) continue;
+    const placed = [];
+    for (const { x, y, w, h, ...element } of elements) {
       const horizontal = share(x, w, clientWidth, left, across);
       const vertical = share(y, h, clientHeight, top, down);
-      if (!horizontal || !vertical) continue;
-      taken.add(id);
-      believed.push({
-        id,
-        kind,
-        label: line(label),
-        ...(COLORS.has(color) && { color }),
-        bounds: { x: horizontal[0], y: vertical[0], w: horizontal[1], h: vertical[1] },
-      });
+      if (!horizontal || !vertical || taken.has(element.id)) continue;
+      taken.add(element.id);
+      const bounds = { x: horizontal[0], y: vertical[0], w: horizontal[1], h: vertical[1] };
+      placed.push({ ...element, bounds });
     }
-    return believed;
+    return placed;
   }
 
   /**
@@ -447,7 +481,31 @@ function discard(frame) {
   clearTimeout(frame.overdue);
   clearTimeout(frame.reloading);
   frame.port.close();
+  frame.exit.close();
   frame.element.remove();
+}
+
+/**
+ * What a document says it draws, as far as that can be so: a bounded number of things, each of a
+ * known kind, with a short label and a box. Nothing else of what was said is held on to, however
+ * large it is. Null when it is no such word at all.
+ *
+ * @param {any} said
+ * @returns {Word | null}
+ */
+function word(said) {
+  if (!Array.isArray(said?.elements)) return null;
+  const { width, height } = said;
+  if (!Number.isFinite(width) || !Number.isFinite(height)) return null;
+  const elements = [];
+  for (const claim of said.elements.slice(0, MOST_ELEMENTS)) {
+    const { id, kind, label, color, x, y, w, h } = claim ?? {};
+    if (!Number.isSafeInteger(id) || id < 0) continue;
+    if (!KINDS.has(kind) || typeof label !== "string") continue;
+    if (![x, y, w, h].every(Number.isFinite)) continue;
+    elements.push({ id, kind, label: line(label), ...(COLORS.has(color) && { color }), x, y, w, h });
+  }
+  return { width, height, elements };
 }
 
 /**
@@ -478,8 +536,9 @@ function share(from, length, frame, start, size) {
  * @param {string} label
  */
 function line(label) {
-  const plain = label
-    .slice(0, 4 * LONGEST_LABEL)
+  // A mere part of a string keeps the whole of it in memory, so what is used is put together anew.
+  const start = Array.from(label.slice(0, 4 * LONGEST_LABEL)).join("");
+  const plain = start
     .replace(/\p{Surrogate}/gu, "")
     .replace(/[\s\p{Cc}]+/gu, " ")
     .trim();

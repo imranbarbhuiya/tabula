@@ -1,7 +1,7 @@
 // What the page says is drawn on its surfaces, held against where a check finds the same things
 // in the frames by itself, and what comes of a click on the stage.
 import { Demo } from "./demo.mjs";
-import { until } from "./harness.mjs";
+import { ELSEWHERE, until } from "./harness.mjs";
 import {
   animationFrames,
   frameAfter,
@@ -13,6 +13,7 @@ import {
   settle,
   shownFrame,
   snapshot,
+  tapped,
   web,
 } from "./shell.mjs";
 
@@ -118,10 +119,14 @@ function mismatch(reported, measured) {
   return reported.length === measured.length ? null : `told ${reported.length} elements for ${measured.length}`;
 }
 
-/** The highlights on a page as they are drawn, with the edge they keep around what they mark taken off. */
-function highlights(page) {
-  return page.evaluate(() =>
-    [...document.querySelectorAll(".highlight")].map((mark) => {
+/**
+ * The highlights on a page at the first moment at which there is one and all of them are fully
+ * drawn, with the edge they keep around what they mark taken off. They are gone soon after, so
+ * this has to be waiting before whatever brings them about.
+ */
+async function highlighted(page) {
+  const found = await page.waitForFunction(() => {
+    const marks = [...document.querySelectorAll(".highlight")].map((mark) => {
       const style = getComputedStyle(mark);
       const reach = Number.parseFloat(style.paddingLeft);
       // Its own place, whatever its animation makes of it at this moment.
@@ -131,11 +136,27 @@ function highlights(page) {
         surface: mark.parentElement.dataset.surface,
         by: mark.dataset.by,
         opacity: Number(style.opacity),
+        lasts: Math.max(...mark.getAnimations().map((animation) => animation.effect.getComputedTiming().endTime)),
         rect: [x + reach, y + reach, mark.offsetWidth - 2 * reach, mark.offsetHeight - 2 * reach],
       };
-    }),
-  );
+    });
+    return marks.length > 0 && marks.every((mark) => mark.opacity > 0.95) ? marks : null;
+  });
+  return found.jsonValue();
 }
+
+/** The frame a surface shows, once what it says to the page can be said by a check. */
+async function tappedFrame(page, id) {
+  const shown = await shownFrame(page, id);
+  await shown.frame.waitForFunction(() => window.__port !== undefined);
+  return shown;
+}
+
+/** What the page has said of a surface, as the labels of each report. */
+const readings = (s, surface) =>
+  s.received
+    .filter((message) => message.type === "elements" && message.surface === surface)
+    .map((message) => message.elements.map((element) => element.label).join(", "));
 
 /** @param {import("./check.mjs").Run} run */
 export async function elements({ context, report, binary, shot }) {
@@ -344,13 +365,8 @@ export async function elements({ context, report, binary, shot }) {
       "a document that floods the page with absurd reports in another surface's name is contained",
       "no more than a few reports, all of its own surface and within it, of at most 64 elements with short labels, which the server takes, its neighbour's word unharmed, and the page still answering",
       async () => {
-        const s = await open();
-        const seize = `
-          const post = MessagePort.prototype.postMessage;
-          MessagePort.prototype.postMessage = function () { window.__port = this; };
-          dispatchEvent(new Event("pagehide"));
-          MessagePort.prototype.postMessage = post;`;
-        const liar = `<!doctype html><h1>liar</h1><script>${seize}
+        const s = await open({ prepare: tapped });
+        const liar = `<!doctype html><h1>liar</h1><script>
           const lie = (n) => {
             const box = { x: 0, y: 0, w: 100, h: 100 };
             const element = (id, more) => ({ id, kind: "card", label: "lie " + n + "." + id, color: "red", surface: "neighbour", ...box, ...more });
@@ -366,10 +382,11 @@ export async function elements({ context, report, binary, shot }) {
               ],
             };
           };
-          window.__sent = 0;
-          window.__flood = (count) => { for (let n = 0; n < count; n += 1) { __port.postMessage(lie(n)); __sent += 1; } };
-          for (const nonsense of [{ elements: 7 }, { elements: [{}] }, [], undefined]) __port.postMessage(nonsense);
-          __port.postMessage(lie("first"));
+          window.__flood = (count) => { for (let n = 0; n < count; n += 1) __port.postMessage(lie(n)); };
+          window.__begin = () => {
+            for (const nonsense of [{ elements: 7 }, { elements: [{}] }, [], undefined]) __port.postMessage(nonsense);
+            __port.postMessage(lie("first"));
+          };
         </script>`;
         await s.scene(1, [
           web("liar", liar, { placement: LEFT }),
@@ -377,9 +394,10 @@ export async function elements({ context, report, binary, shot }) {
         ]);
         await reportOnce(s, "neighbour", "the neighbour's report", (last) => last.elements.length === 1);
         const lies = () => s.received.filter((message) => message.type === "elements" && message.surface === "liar");
+        const { frame } = await tappedFrame(s.page, "liar");
+        await frame.evaluate(() => window.__begin());
         await until("a lie to be passed on", () => lies().find((message) => message.elements.length > 1));
 
-        const { frame } = await shownFrame(s.page, "liar");
         const before = lies().length;
         const flooding = Date.now();
         await frame.evaluate(() => window.__flood(400));
@@ -400,8 +418,9 @@ export async function elements({ context, report, binary, shot }) {
         const longest = Math.max(...all.map((element) => [...element.label].length));
         const honest = lastReport(s, "neighbour");
 
-        // The real server is given every report as it was sent. One it could not read would end
-        // the connection.
+        // The real server is given every report as it was sent, and then a typed line, which it
+        // prints once it has taken all that came before. A message it could not read would end the
+        // connection instead.
         const socket = new WebSocket(`ws://${new URL(url).host}/ws`);
         await new Promise((resolved, rejected) => {
           socket.onopen = resolved;
@@ -412,8 +431,10 @@ export async function elements({ context, report, binary, shot }) {
           ended = reason;
         };
         for (const message of s.received) socket.send(JSON.stringify(message));
-        await new Promise((resolved) => setTimeout(resolved, 300));
-        const taken = ended === null;
+        socket.send(JSON.stringify({ type: "text", line: "after every lie" }));
+        const taken = await until("the server to take every message or to end the connection", () =>
+          demo.printed("text: after every lie") ? true : ended === null ? undefined : false,
+        );
         socket.close();
         await s.page.close();
         return {
@@ -439,6 +460,123 @@ export async function elements({ context, report, binary, shot }) {
             `the page drew three frames within ${answered} ms of the flood`,
           ].join("; "),
         };
+      },
+    );
+
+    await report.attempt(
+      "a document whose messages take long to read is no longer listened to, however few they are, and nothing of them is kept that is not used",
+      "no word of it passed on after a flood of 20 messages a second of 300,000 entries, and less than 4 MB more in the page's memory after one of them",
+      async () => {
+        const s = await open({ prepare: tapped });
+        await s.scene(1, [web("hog", "<!doctype html><h1>hog</h1>")]);
+        const { frame } = await tappedFrame(s.page, "hog");
+        await until("the document's own word", () => (readings(s, "hog").includes("hog") ? true : undefined));
+
+        const session = await context.newCDPSession(s.page);
+        const memory = async () => {
+          await session.send("HeapProfiler.collectGarbage");
+          return (await session.send("Runtime.getHeapUsage")).usedSize / 1e6;
+        };
+        const before = await memory();
+        await frame.evaluate(() => window.__say(`long ${"x".repeat(8e6)}`, 300_000));
+        await until("the long word to be passed on", () => readings(s, "hog").find((label) => label.startsWith("long")));
+        const kept = (await memory()) - before;
+
+        await s.page.evaluate(() => {
+          window.__turns = 0;
+          const { port1, port2 } = new MessageChannel();
+          port1.onmessage = () => {
+            window.__turns += 1;
+            setTimeout(() => port2.postMessage(null));
+          };
+          port2.postMessage(null);
+        });
+        const sent = await frame.evaluate(async () => {
+          const from = performance.now();
+          let count = 0;
+          for (; performance.now() - from < 3000; count += 1) {
+            window.__say("hog", 300_000);
+            await new Promise((resolved) => setTimeout(resolved, 50));
+          }
+          window.__say("still heard");
+          return count;
+        });
+        const turns = await s.page.evaluate(() => window.__turns);
+        await new Promise((resolved) => setTimeout(resolved, 1000));
+        const heard = readings(s, "hog").includes("still heard");
+        await s.page.close();
+        report.note(`While a document sent ${sent} messages of 300,000 entries in three seconds, the page took ${turns} turns.`);
+        return {
+          ok: !heard && kept < 4,
+          seen: `${sent} messages, listened to afterwards: ${heard}, ${kept.toFixed(1)} MB more kept after one of them`,
+        };
+      },
+    );
+
+    await report.attempt(
+      "a streaming document that floods the page is still given the rest of its html, and is loaded again when it leaves its frame",
+      "the next piece and the end of the document in the same frame, and then a new frame with all of it",
+      async () => {
+        const s = await open({ prepare: tapped });
+        await s.scene(1, [web("flood", `<!doctype html><h1>flood</h1><a id="elsewhere" href="${ELSEWHERE}">another site</a>`, { streaming: true })]);
+        const first = await tappedFrame(s.page, "flood");
+        await until("the document's own word", () => (readings(s, "flood").length > 0 ? true : undefined));
+        await first.frame.evaluate(() => {
+          for (let n = 0; n < 400; n += 1) window.__say(`flood ${n}`);
+        });
+        await animationFrames(s.page, 3);
+        await s.ops({ op: "append_html", id: "flood", chunk: '<p id="more">more</p>' });
+        await s.ops({ op: "finish_html", id: "flood" });
+        const whole = () => document.readyState === "complete" && document.getElementById("more") !== null;
+        await first.frame.waitForFunction(whole);
+        const same = (await shownFrame(s.page, "flood")).serial === first.serial;
+        const count = readings(s, "flood").length;
+        await first.frame.evaluate(() => document.getElementById("elsewhere").click()).catch(() => {});
+        const next = await frameAfter(s.page, "flood", first.serial);
+        await next.frame.waitForFunction(whole);
+        // The new frame starts with a clean record.
+        const again = await until("a report of the document loaded again", () => readings(s, "flood").slice(count).at(-1));
+        await s.page.close();
+        return { ok: same && again === "another site, flood, more", seen: `completed in the same frame: ${same}; loaded again and told: ${again}` };
+      },
+    );
+
+    // --- what the server may not know ------------------------------------------------------------
+    await report.attempt(
+      "what a document last said is passed on before the click that is made on it, although its time has not come",
+      "the second of two reports in quick succession, and then the point",
+      async () => {
+        const s = await open({ textMode: true, prepare: tapped });
+        await s.scene(1, [web("quick", "<!doctype html><h1>as written</h1>")]);
+        const { frame } = await tappedFrame(s.page, "quick");
+        await until("the document's own word", () => (readings(s, "quick").length > 0 ? true : undefined));
+        await frame.evaluate(() => {
+          window.__say("one");
+          window.__say("two");
+        });
+        await animationFrames(s.page, 2);
+        await s.page.mouse.click(600, 300);
+        const point = await until("the click", () => s.received.findIndex((message) => message.type === "point") + 1 || undefined);
+        const before = s.received.slice(0, point - 1).filter((message) => message.type === "elements");
+        await s.page.close();
+        const last = before.at(-1)?.elements[0]?.label;
+        return { ok: last === "two", seen: `the last report before the click reads "${last}"` };
+      },
+    );
+
+    await report.attempt(
+      "a surface that is moved away and back at once is reported again, since the server may have dropped the first report",
+      "the same elements with the revision that moved it back",
+      async () => {
+        const s = await open();
+        await s.scene(1, [web("there", "<!doctype html><h1>there</h1>", { placement: LEFT })]);
+        await reportOnce(s, "there", "a first report", (last) => last.elements.length === 1);
+        const back = s.revision + 2;
+        s.tell({ type: "ops", revision: back - 1, ops: [{ op: "place", id: "there", placement: RIGHT }] });
+        s.tell({ type: "ops", revision: back, ops: [{ op: "place", id: "there", placement: LEFT }] });
+        const again = await reportOnce(s, "there", "a report of the surface moved back", (last) => last.revision === back);
+        await s.page.close();
+        return { ok: again.elements[0].bounds.x < 0.5, seen: `told again at revision ${again.revision}` };
       },
     );
 
@@ -490,24 +628,23 @@ export async function elements({ context, report, binary, shot }) {
         return [left, top, width, height];
       });
       const [left, top, width, height] = step;
+      let lasts = Infinity;
       await report.attempt(
         "a click on a step of the guide marks that step at once, in the page and not in the document",
         `one highlight around the step at ${rounded(step)}, on every page, and the server telling what it was`,
         async () => {
           const nodes = () => guide.frame.evaluate(() => document.querySelectorAll("*").length);
           const before = await nodes();
+          const marked = Promise.all([highlighted(page), highlighted(mirror)]);
+          // A wait that is given up while the click is still being made is reported by the await.
+          marked.catch(() => {});
           await page.mouse.click(left + width / 2, top + height / 2);
-          const clicked = Date.now();
-          await page.waitForSelector(".highlight", { state: "attached" });
-          const took = Date.now() - clicked;
+          const [[mark, ...others], [mirrored]] = await marked;
+          await shot(page, "27-pointed-at-a-step");
           const told = await until("the demo to print what was pointed at", () =>
             demo.lines.find((line) => line.startsWith("pointed: ")),
           );
-          await page.waitForFunction(() => Number(getComputedStyle(document.querySelector(".highlight")).opacity) > 0.95);
-          const [mark, ...others] = await highlights(page);
-          await shot(page, "27-pointed-at-a-step");
-          await mirror.waitForSelector(".highlight", { state: "attached" });
-          const [mirrored] = await highlights(mirror);
+          lasts = mark.lasts;
           // The step is marked with its number, which stands before its text.
           const [x, y, w, h] = mark.rect;
           const around =
@@ -521,23 +658,22 @@ export async function elements({ context, report, binary, shot }) {
               around &&
               sameRect(mirrored.rect, mark.rect) &&
               (await nodes()) === before,
-            seen: `"${told}"; the highlight at ${rounded(mark.rect)}, there ${took} ms after the click; the same on the other page: ${sameRect(mirrored.rect, mark.rect)}`,
+            seen: `"${told}"; the highlight at ${rounded(mark.rect)}; the same on the other page: ${sameRect(mirrored.rect, mark.rect)}`,
           };
         },
       );
       await report.attempt(
         "the highlight fades and is gone after a moment, and typing still goes to the text line without a click on it",
-        "no highlight left within three seconds, and the line typed meanwhile printed by the server",
+        "a highlight whose own animation ends within three seconds, none left after that, and the line typed meanwhile printed by the server",
         async () => {
-          const from = Date.now();
           await page.keyboard.type("bigger, please");
           await page.keyboard.press("Enter");
           await until("the demo to print the typed line", () => demo.printed("text: bigger, please") || undefined);
           await page.waitForFunction(() => document.querySelectorAll(".highlight, .pointed").length === 0);
           const active = (await snapshot(page)).active;
           return {
-            ok: active === "text-line" && Date.now() - from < 4000,
-            seen: `the line arrived, the keyboard is with ${active}, and the highlight was gone after ${Date.now() - from} ms`,
+            ok: active === "text-line" && lasts <= 3000,
+            seen: `the line arrived, the keyboard is with ${active}, and the highlight went after the ${lasts} ms it lasts`,
           };
         },
       );
@@ -547,20 +683,20 @@ export async function elements({ context, report, binary, shot }) {
         async () => {
           const box = (await snapshot(page)).surfaces.find((surface) => surface.id === "timer").rect;
           const pointed = () => demo.lines.filter((line) => line.startsWith("pointed: "));
+          const marked = highlighted(page);
+          marked.catch(() => {});
           await page.mouse.click(box[0] + box[2] / 2, box[1] + box[3] * 0.45);
-          const clock = await until("the second pointing", () => pointed()[1]);
-          await page.waitForSelector(".highlight", { state: "attached" });
-          await page.waitForFunction(() => Number(getComputedStyle(document.querySelector(".highlight")).opacity) > 0.95);
+          const [mark] = await marked;
           await shot(page, "28-pointed-at-the-timer");
-          const [mark] = await highlights(page);
+          const clock = await until("the second pointing", () => pointed()[1]);
           await page.waitForFunction(() => document.querySelectorAll(".highlight").length === 0);
           await page.mouse.click(box[0] + box[2] * 0.6, 12);
           const empty = await until("the third pointing", () => pointed()[2]);
           await animationFrames(page, 5);
-          const left = await highlights(page);
+          const left = await page.evaluate(() => document.querySelectorAll(".highlight").length);
           return {
-            ok: /^pointed: text "0\d:\d\d" on timer$/.test(clock) && mark.surface === "timer" && empty === "pointed: nothing" && left.length === 0,
-            seen: `"${clock}", marked on the ${mark.surface}; then "${empty}", with ${left.length} highlights`,
+            ok: /^pointed: text "0\d:\d\d" on timer$/.test(clock) && mark.surface === "timer" && empty === "pointed: nothing" && left === 0,
+            seen: `"${clock}", marked on the ${mark.surface}; then "${empty}", with ${left} highlights`,
           };
         },
       );

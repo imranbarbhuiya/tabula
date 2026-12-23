@@ -13,6 +13,7 @@ import {
   shownFrame,
   snapshot,
   stagePlacement,
+  tapped,
   web,
 } from "./shell.mjs";
 
@@ -446,12 +447,17 @@ export async function scripted({ context, report, binary, shot }) {
       "a replacement whose document never says it has painted is shown once the time for that is up",
       "the replacement on screen no sooner than 2500 ms after it was given its html, and no later than the wait allows",
       async () => {
-        const s = await open();
+        // No frame of a surface is ever told that it is about to paint.
+        const s = await open({
+          prepare: (page) =>
+            page.addInitScript(() => {
+              if (window !== top) window.requestAnimationFrame = () => 0;
+            }),
+        });
         await s.scene(1, [web("s", OLD)]);
         const old = await shownFrame(s.page, "s");
         await old.frame.waitForFunction(() => document.getElementById("old") !== null);
-        const silent = '<script>window.requestAnimationFrame = () => 0;</script><h1 id="new">the replacement</h1>';
-        await s.ops({ op: "set_content", id: "s", content: { kind: "web", html: silent } });
+        await s.ops({ op: "set_content", id: "s", content: { kind: "web", html: '<h1 id="new">the replacement</h1>' } });
         const next = await frameAfter(s.page, "s", old.serial);
         const heading = await next.frame.evaluate(() => document.getElementById("new")?.textContent);
         const { applied, gone } = await replacementTimes(s, "s", old.serial);
@@ -464,24 +470,24 @@ export async function scripted({ context, report, binary, shot }) {
     );
 
     await report.attempt(
-      "a document can reach its port, and nothing it sends there but the words the shell knows has any effect",
+      "nothing a document sends on its port but the words the shell knows has any effect",
       "the port in the document's hands, four messages sent on it, and the old document still on screen until the time for the replacement is up",
       async () => {
-        const s = await open();
+        const s = await open({ prepare: tapped });
         await s.scene(1, [web("s", OLD)]);
         const old = await shownFrame(s.page, "s");
         await old.frame.waitForFunction(() => document.getElementById("old") !== null);
         // Nothing here gives the document a body, so nothing in it is ready to be shown.
         const meddling = `<script>
-          const post = MessagePort.prototype.postMessage;
-          MessagePort.prototype.postMessage = function () { window.__port = this; };
-          dispatchEvent(new Event("pagehide"));
-          MessagePort.prototype.postMessage = post;
           window.__sent = 0;
-          for (const message of [{ painted: true }, ["painted"], 7, null]) {
-            window.__port.postMessage(message);
-            window.__sent += 1;
-          }
+          const waiting = setInterval(() => {
+            if (!window.__port) return;
+            clearInterval(waiting);
+            for (const message of [{ painted: true }, ["painted"], 7, null]) {
+              window.__port.postMessage(message);
+              window.__sent += 1;
+            }
+          }, 20);
         </script>`;
         await s.ops({ op: "set_content", id: "s", content: { kind: "web", html: meddling, streaming: true } });
         const next = await frameAfter(s.page, "s", old.serial);

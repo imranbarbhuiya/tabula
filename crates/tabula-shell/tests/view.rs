@@ -154,6 +154,50 @@ fn an_element_that_shows_at_an_edge_of_another_surface_is_not_hidden() {
 }
 
 #[test]
+fn an_element_is_hidden_by_how_much_of_it_is_covered_and_not_by_where() {
+    let row = (1, region(0.0, 0.4, 1.0, 0.1));
+    let under = |covers: &[(&str, Region)]| {
+        let mut surfaces = vec![surface("guide", whole(), &[row])];
+        surfaces.extend(
+            covers
+                .iter()
+                .map(|(name, bounds)| surface(name, *bounds, &[])),
+        );
+        view(surfaces)
+    };
+
+    // The middle is covered, and more than a third shows beside it.
+    let middle = region(0.18, 0.0, 0.64, 1.0);
+    assert_eq!(under(&[("timer", middle)]).hidden_by(1), None);
+    let nearly_all = region(0.05, 0.0, 0.9, 1.0);
+    assert_eq!(
+        under(&[("timer", nearly_all)]).hidden_by(1),
+        Some(&id("timer"))
+    );
+
+    // Several hide it together, and the one that covers the most of it is the one to name.
+    let left = region(0.0, 0.0, 0.3, 1.0);
+    let rest = region(0.3, 0.3, 0.65, 0.3);
+    assert_eq!(under(&[("left", left)]).hidden_by(1), None);
+    assert_eq!(under(&[("rest", rest)]).hidden_by(1), None);
+    let both = under(&[("rest", rest), ("left", left)]);
+    assert_eq!(both.hidden_by(1), Some(&id("rest")));
+
+    // What two cover counts once: a quarter shows, though the two come to more than the row.
+    let twice = under(&[
+        ("a", region(0.0, 0.0, 0.75, 1.0)),
+        ("b", region(0.1, 0.4, 0.6, 0.05)),
+        ("c", region(0.2, 0.42, 0.5, 0.2)),
+    ]);
+    assert_eq!(twice.hidden_by(1), None);
+
+    // A surface beneath covers nothing.
+    let mut beneath = under(&[("timer", whole())]);
+    beneath.surfaces.reverse();
+    assert_eq!(beneath.hidden_by(1), None);
+}
+
+#[test]
 fn a_point_that_hits_nothing_stands_for_the_nearest_few() {
     let steps: Vec<(u64, Region)> = (0..8u32)
         .map(|n| {

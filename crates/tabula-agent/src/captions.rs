@@ -3,6 +3,8 @@ use std::mem;
 use tabula_live::Speaker;
 use tabula_shell::Caption;
 
+use crate::pointing;
+
 /// Turns transcript fragments into captions, which carry a speaker's whole line so far.
 ///
 /// What the model says in one go often comes as several utterances, with tool calls between
@@ -11,6 +13,9 @@ use tabula_shell::Caption;
 /// person has spoken, a notice was sent, or an utterance ended as interrupted. That last is
 /// how a reply ends that was cut off or taken back, and how a sentence ends that the provider
 /// said in passing, such as that it is trying again.
+///
+/// A line of the person's is shown without the passage about their pointing that the runtime
+/// may have sent ahead of it. A provider gives back what it was sent and need not know of that.
 #[derive(Debug, Default)]
 pub(crate) struct Captions {
     user: Line,
@@ -78,9 +83,13 @@ impl Captions {
 
 impl Line {
     fn caption(&self, speaker: Speaker, is_final: bool) -> Option<Caption> {
-        (!self.text.trim().is_empty()).then(|| Caption {
+        let text = match speaker {
+            Speaker::User => pointing::said(&self.text, is_final),
+            Speaker::Model => &self.text,
+        };
+        (!text.trim().is_empty()).then(|| Caption {
             speaker,
-            text: self.text.clone(),
+            text: text.to_owned(),
             is_final,
         })
     }
@@ -193,6 +202,42 @@ mod tests {
         assert_eq!(
             captions.hear(Speaker::Model, "It is being written now.", false),
             caption(Speaker::Model, "It is being written now.", false)
+        );
+    }
+
+    #[test]
+    fn a_passage_about_pointing_is_never_shown_however_it_comes_back() {
+        const LINE: &str = "<pointing>They pointed at it.</pointing>\nmake this bigger";
+        let mut captions = Captions::default();
+
+        assert_eq!(
+            captions.hear(Speaker::User, LINE, true),
+            caption(Speaker::User, "make this bigger", true)
+        );
+
+        let shown: Vec<String> = LINE
+            .char_indices()
+            .map(|(at, letter)| (&LINE[at..at + letter.len_utf8()], at + 1 == LINE.len()))
+            .filter_map(|(fragment, last)| captions.hear(Speaker::User, fragment, last))
+            .map(|caption| caption.text)
+            .collect();
+        assert_eq!(shown.first().map(String::as_str), Some("m"), "{shown:?}");
+        assert_eq!(shown.last().map(String::as_str), Some("make this bigger"));
+
+        // Someone who types the tag themselves has said it, and so has one who means less by it.
+        let typed = "<pointing>that</pointing> make it bigger";
+        assert_eq!(captions.hear(Speaker::User, "<point", false), None);
+        assert_eq!(
+            captions.hear(Speaker::User, "ing>that</pointing> make it bigger", true),
+            caption(Speaker::User, typed, true)
+        );
+        assert_eq!(
+            captions.hear(Speaker::User, "<", true),
+            caption(Speaker::User, "<", true)
+        );
+        assert_eq!(
+            captions.hear(Speaker::Model, "<pointing>", false),
+            caption(Speaker::Model, "<pointing>", false)
         );
     }
 

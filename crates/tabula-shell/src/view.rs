@@ -24,6 +24,9 @@ const HOLDER: f64 = 0.4;
 /// A rough place is tried out at this many steps each way from its middle.
 const STEPS: i32 = 10;
 
+/// An element of which less than this share is left uncovered is hidden.
+const SEEN: f64 = 0.2;
+
 /// Far enough inside a box to be in it, and too little to see.
 const INSIDE: f64 = 1e-9;
 
@@ -192,24 +195,26 @@ impl View {
         })
     }
 
-    /// The surface that hides the element with this id from view, if one does.
+    /// The surface that hides the element with this id from view, if so much of the element lies
+    /// under other surfaces that what is left of it says nothing. When several lie over it, the
+    /// one that covers the most of it.
     pub fn hidden_by(&self, id: u64) -> Option<&SurfaceId> {
         let (surface, element) = self.element(id)?;
-        let within = |share_x: f64, share_y: f64| Point {
-            x: element.bounds.x() + element.bounds.w() * share_x,
-            y: element.bounds.y() + element.bounds.h() * share_y,
-        };
-        let middle = within(0.5, 0.5);
-        let seen = [(0.5, 0.5), (0.2, 0.2), (0.8, 0.2), (0.2, 0.8), (0.8, 0.8)]
-            .into_iter()
-            .any(|(x, y)| {
-                self.surface_at(within(x, y))
-                    .is_some_and(|top| top.id == surface.id)
-            });
-        if seen {
+        let above = self.surfaces.iter().rev();
+        let covers: Vec<(&SurfaceId, Cut)> = above
+            .take_while(|other| other.id != surface.id)
+            .filter_map(|other| Some((&other.id, cut(&element.bounds, &other.bounds)?)))
+            .collect();
+        let seen = 1.0 - covered(&covers) / (element.bounds.w() * element.bounds.h());
+        if seen >= SEEN {
             return None;
         }
-        self.surface_at(middle).map(|top| &top.id)
+        // The last of two that cover as much is taken, which is the upper one.
+        let (most, _) = covers
+            .iter()
+            .rev()
+            .max_by(|(_, a), (_, b)| a.area().total_cmp(&b.area()))?;
+        Some(most)
     }
 
     /// What `point` stands for, the likeliest first: the smallest element there and then those
@@ -365,6 +370,59 @@ fn holds(outer: &Region, inner: &Region) -> bool {
         && inner.y() >= outer.y() - SLACK
         && inner.x() + inner.w() <= outer.x() + outer.w() + SLACK
         && inner.y() + inner.h() <= outer.y() + outer.h() + SLACK
+}
+
+/// A part of an element that something lies over.
+#[derive(Debug, Clone, Copy)]
+struct Cut {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+
+impl Cut {
+    fn area(self) -> f64 {
+        (self.right - self.left) * (self.bottom - self.top)
+    }
+}
+
+/// The part that two boxes share, if there is any.
+fn cut(a: &Region, b: &Region) -> Option<Cut> {
+    let shared = Cut {
+        left: a.x().max(b.x()),
+        top: a.y().max(b.y()),
+        right: (a.x() + a.w()).min(b.x() + b.w()),
+        bottom: (a.y() + a.h()).min(b.y() + b.h()),
+    };
+    (shared.right > shared.left && shared.bottom > shared.top).then_some(shared)
+}
+
+/// The area that parts of an element cover together, what several cover counting once.
+fn covered(covers: &[(&SurfaceId, Cut)]) -> f64 {
+    let mut edges: Vec<f64> = covers
+        .iter()
+        .flat_map(|(_, cut)| [cut.left, cut.right])
+        .collect();
+    edges.sort_by(f64::total_cmp);
+    // Between two edges that follow each other every part is as high as anywhere.
+    let strips = edges.windows(2).map(|strip| {
+        let (from, to) = (strip[0], strip[1]);
+        let mut spans: Vec<(f64, f64)> = covers
+            .iter()
+            .filter(|(_, cut)| cut.left <= from && cut.right >= to)
+            .map(|(_, cut)| (cut.top, cut.bottom))
+            .collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut height = 0.0;
+        let mut reached = f64::NEG_INFINITY;
+        for (top, bottom) in spans {
+            height += (bottom - top.max(reached)).max(0.0);
+            reached = reached.max(bottom);
+        }
+        (to - from) * height
+    });
+    strips.sum()
 }
 
 /// The point of a box that is nearest to `point`.

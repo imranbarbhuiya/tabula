@@ -17,10 +17,9 @@
 //! large a message the server reads and how long a side of a stage it believes, then a `scene`,
 //! then the `ops` applied since that scene was captured, then the last `standing` message if
 //! there has been one and `text_mode_ended` if text mode has ended, then whatever happens next
-//! as it happens. `ops` carries the revision the
-//! scene reaches once those ops are applied, which is always the previous revision plus one. A
-//! page that sees a later revision than that has missed a message: it closes the socket and
-//! connects again.
+//! as it happens. `ops` carries the revision the scene reaches once those ops are applied, which
+//! is always the previous revision plus one. A page that sees a later revision than that has
+//! missed a message: it closes the socket and connects again.
 //!
 //! Every `scene` names its epoch. Revisions count up within an epoch, and an epoch ends when
 //! the scene is replaced other than by the ops pages were sent, or when the server restarts. A
@@ -31,11 +30,11 @@
 //! one, replaces everything the page holds.
 //!
 //! A `caption` is shown for a while and fades, and so is a `highlight`, which marks a part of a
-//! surface. A `standing` message stays until the next one
-//! replaces it or takes it away, and is part of what a new page catches up on, so it is how a
-//! page is told what holds until further notice. Text mode ends when the receiver of
-//! [`Shell::input`] is dropped or closed: connected pages are sent `text_mode_ended` and take
-//! their input away, and a page that connects afterwards is greeted with text mode off.
+//! surface. A `standing` message stays until the next one replaces it or takes it away, and is
+//! part of what a new page catches up on, so it is how a page is told what holds until further
+//! notice. Text mode ends when the receiver of [`Shell::input`] is dropped or closed: connected
+//! pages are sent `text_mode_ended` and take their input away, and a page that connects
+//! afterwards is greeted with text mode off.
 //!
 //! A page answers `hello` with `stage`, the size of the area it places surfaces in, and sends
 //! it again whenever that size changes. A size with a side of nothing, or with one longer than
@@ -50,8 +49,10 @@
 //! surface's frame, from what is really drawn: headings, list items, table rows and cells,
 //! images, drawings and their parts, blocks that are set apart from what is around them, and
 //! text that stands by itself. Of things nested in one another it reports the one a person would
-//! mean, and leaves out what cannot be seen. It sends them again when they have changed, at
-//! intervals that grow for as long as a document keeps changing.
+//! mean, and leaves out what cannot be seen. It sends them again when the document has changed or
+//! been scrolled, at intervals that grow for as long as that goes on, and once in a few seconds
+//! while a style animates by itself. What is in a shadow root is found and followed like the rest
+//! unless the root is closed.
 //!
 //! With several pages connected, the elements are those of the page whose stage size counts.
 //! They are kept when that page was the last to leave, as the size is. A report names the epoch
@@ -88,14 +89,19 @@
 //! same, to a link that leads off this server or under a browser without fetch metadata, tells
 //! the page as it goes, and the page loads the surface's html again in a fresh frame.
 //!
-//! The channel that carries html into a frame is within reach of the document's own scripts.
+//! The channel that carries html into a frame may be within reach of the document's own scripts.
 //! The page believes nothing that arrives on it: the most a document can do there is decide
 //! when it replaces the document before it, within a time limit, have itself loaded again, or
 //! say of itself that it draws what it does not. What it says it draws is attributed to the
 //! frame it came from, cut off at that surface's edges and at a fixed number of elements with
 //! labels of a fixed length, and passed on at most twice a second, or once more when someone
-//! presses on the surface. A document that sends more messages than an honest one ever would is
-//! no longer listened to.
+//! presses on the surface.
+//!
+//! A document that sends more messages than an honest one ever would, or messages that take the
+//! page longer to read, is no longer listened to. What it last said it draws stands until it is
+//! replaced or loaded again, and nothing else changes for it: it is still given the rest of its
+//! html, and is still loaded again when it is lost. A single message is always read as a whole,
+//! so one that is large enough can hold the page up once.
 //!
 //! The server refuses every request, for the page or the socket, whose `Host` is not the address
 //! it is bound to, a loopback address or `localhost`, on its own port. A page on some other site
