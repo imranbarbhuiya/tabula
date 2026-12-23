@@ -35,7 +35,7 @@ export class Stage {
   #focus = null;
   /**
    * The epoch of the scene on screen, or null when the stage holds nothing it can build on:
-   * before the first scene, and after ops it could not apply in full.
+   * before the first scene, and after a scene or ops it could not apply in full.
    *
    * @type {string | null}
    */
@@ -59,7 +59,8 @@ export class Stage {
    * Takes a whole scene. Revisions only grow within an epoch, so a scene of the stage's own
    * epoch that is no newer than the stage holds nothing new, and nothing changes. Any other
    * replaces the scene on screen, keeping the frame of every surface whose document is
-   * unchanged, or was streaming and has only grown or been finished.
+   * unchanged, or was streaming and has only grown or been finished. Throws when the scene
+   * cannot be shown, which leaves the stage in need of another.
    *
    * @param {string} epoch
    * @param {Scene} scene
@@ -67,12 +68,17 @@ export class Stage {
   reset(epoch, scene) {
     if (epoch === this.#epoch && scene.revision <= this.revision) return;
     // Without an epoch nothing is skipped, so a reset that fails part-way leaves the stage
-    // asking for a scene instead of trusting a half-built one.
+    // in need of a scene instead of trusting a half-built one.
     this.#epoch = null;
     const previous = new Map(this.#entries.map((entry) => [entry.id, entry]));
-    this.#entries = scene.surfaces.map((surface) => {
+    const entries = scene.surfaces.map((surface) => {
       const entry = previous.get(surface.id);
-      if (!entry) return this.#open(surface);
+      if (!entry) {
+        const opened = this.#open(surface);
+        // Held from now on, so that the scene after one that fails part-way finds it.
+        this.#entries.push(opened);
+        return opened;
+      }
       previous.delete(surface.id);
       entry.title = surface.title;
       entry.placement = surface.placement;
@@ -81,6 +87,7 @@ export class Stage {
       this.#show(entry, surface.content);
       return entry;
     });
+    this.#entries = entries;
     for (const entry of previous.values()) entry.view?.remove();
     this.#restack();
     this.#setFocus(scene.focus);
@@ -90,14 +97,15 @@ export class Stage {
 
   /**
    * Applies the ops of one patch, unless the stage is already at their revision or past it and
-   * so has applied them before. Throws when they do not follow the scene on screen, which
-   * leaves the stage in need of a scene.
+   * so has applied them before. Throws when they do not follow the scene on screen, or when
+   * there is none they could follow, which leaves the stage in need of a scene.
    *
    * @param {number} revision The revision the ops lead to.
    * @param {Op[]} ops
    */
   apply(revision, ops) {
-    if (this.#epoch !== null && revision <= this.revision) return;
+    if (this.#epoch === null) throw new Error("the stage holds no scene for ops to follow");
+    if (revision <= this.revision) return;
     if (revision !== this.revision + 1) {
       throw new Error(`ops lead to revision ${revision} but the stage is at ${this.revision}`);
     }

@@ -563,6 +563,49 @@ fn the_socket_file_is_private_and_removed_with_the_server() {
 }
 
 #[test]
+fn what_an_earlier_bind_left_where_it_stages_its_socket_is_cleared() {
+    let dir = Dir::new();
+    let staging = dir.0.join("control.sock.new");
+    fs::create_dir(&staging).unwrap();
+    drop(UnixListener::bind(staging.join("s")).unwrap());
+
+    let _server = Server::bind(dir.socket()).unwrap();
+
+    assert!(dir.socket().exists());
+    assert!(!staging.exists());
+}
+
+#[test]
+fn a_file_that_no_bind_leaves_survives_where_the_socket_is_staged_and_stops_the_bind() {
+    let dir = Dir::new();
+    let foreign = dir.0.join("control.sock.new/notes");
+    fs::create_dir(foreign.parent().unwrap()).unwrap();
+    fs::write(&foreign, "keep").unwrap();
+
+    assert!(Server::bind(dir.socket()).is_err());
+
+    assert_eq!(fs::read_to_string(&foreign).unwrap(), "keep");
+    assert!(!dir.socket().exists());
+}
+
+#[test]
+fn a_link_where_the_socket_is_staged_is_not_followed_and_stops_the_bind() {
+    let dir = Dir::new();
+    let elsewhere = dir.0.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("s"), "keep").unwrap();
+    let link = dir.0.join("control.sock.new");
+    std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+
+    let error = Server::bind(dir.socket()).err().unwrap();
+
+    assert_eq!(error.kind(), ErrorKind::AddrInUse);
+    assert_eq!(fs::read_to_string(elsewhere.join("s")).unwrap(), "keep");
+    assert!(link.is_symlink());
+    assert!(!dir.socket().exists());
+}
+
+#[test]
 fn binding_replaces_a_dead_socket_but_nothing_else() {
     let dir = Dir::new();
 

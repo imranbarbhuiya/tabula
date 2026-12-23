@@ -2665,8 +2665,8 @@ async fn a_refit_that_fails_leaves_the_document_that_was_there_and_the_front_mod
         news(&front.requests()[5]),
         "<notice>Fitting the document for surface `guide` to the surface's new shape failed: \
          the writing broke off before the end. The surface still shows the document it had \
-         before, laid out for the old shape, so it may not sit well in the new one. Nothing the \
-         person asked for was lost. Tell the person in a few words that it may not fit its new \
+         before, laid out for the old shape, so it may not sit well in the new one. The fitting \
+         was not something the person asked for. Tell the person in a few words that it may not fit its new \
          place well yet. Offer to try again, which you do with revise_surface in mode \
          \"amend\", asking for the same content laid out to fit.</notice>"
     );
@@ -3175,12 +3175,12 @@ async fn a_fitting_that_is_cut_off_leaves_the_document_that_was_there() {
     assert_eq!(
         news(&front.requests()[5]),
         "<notice>Fitting the document for surface `guide` to the surface's new shape failed: \
-         the writing ran into the length limit before the end. The surface still shows the \
-         document it had before, laid out for the old shape, so it may not sit well in the new \
-         one. Nothing the person asked for was lost. Tell the person in a few words that it may \
-         not fit its new place well yet. Do not ask for the same again with mode \"amend\": that \
-         writes the whole document again, which this one is too long for, so it would be cut \
-         off at the same place. What would help is to replace it with a shorter one, which you \
+         the writer ran into the length limit before the document was finished. The surface \
+         still shows the document it had before, laid out for the old shape, so it may not sit \
+         well in the new one. The fitting was not something the person asked for. Tell the \
+         person in a few words that it may not fit its new place well yet. Do not ask for the \
+         same again with mode \"amend\": that writes the whole document again, and would most \
+         likely run into the same limit. What would help is to replace it with a shorter one, which you \
          do with revise_surface in mode \"replace\" and a brief that asks for less. Otherwise \
          leave it as it is.</notice>"
     );
@@ -3263,13 +3263,14 @@ async fn a_change_that_is_cut_off_leaves_the_document_that_was_there() {
     );
     assert_eq!(
         news(&front.requests()[8]),
-        "<notice>Revising surface `guide` failed: the writing ran into the length limit before \
-         the end. The surface still shows the document it had before. That document was also to \
+        "<notice>Revising surface `guide` failed: the writer ran into the length limit before \
+         the document was finished. The surface still shows the document it had before. That \
+         document was also to \
          be laid out again for the surface's new shape, and this failed with the change, so it \
          may not sit well there. Tell the person that the change did not happen and that the \
          document may not fit its place well yet. Do not ask for the same again with mode \
-         \"amend\": that writes the whole document again, which this one is too long for, so it \
-         would be cut off at the same place. What would help is to replace it with a shorter \
+         \"amend\": that writes the whole document again, and would most likely run into the same \
+         limit. What would help is to replace it with a shorter \
          one, which you do with revise_surface in mode \"replace\" and a brief that asks for \
          less. Otherwise leave it as it is.</notice>"
     );
@@ -3290,11 +3291,10 @@ async fn a_change_that_is_cut_off_leaves_the_document_that_was_there() {
     assert!(page.shows("guide", GUIDE), "{:?}", page.document("guide"));
     assert_eq!(
         news(&front.requests()[13]),
-        "<notice>Revising surface `guide` failed: the writing ran into the length limit before \
-         the end. The surface still shows the document it had before. Tell the person that the \
+        "<notice>Revising surface `guide` failed: the writer ran into the length limit before \
+         the document was finished. The surface still shows the document it had before. Tell the person that the \
          change did not happen. Do not ask for the same again with mode \"amend\": that writes \
-         the whole document again, which this one is too long for, so it would be cut off at \
-         the same place. What would help is to replace it with a shorter one, which you do with \
+         the whole document again, and would most likely run into the same limit. What would help is to replace it with a shorter one, which you do with \
          revise_surface in mode \"replace\" and a brief that asks for less. Otherwise leave it \
          as it is.</notice>"
     );
@@ -3605,17 +3605,16 @@ async fn a_fitting_that_follows_a_failed_replacement_is_not_tried_again_when_it_
     page.type_line("a timer instead").await;
     page.hears(Speaker::Model, "A timer instead.").await;
     second.dropped().await;
-    third.fail(bad_key()).await;
+    third.fail(garbled()).await;
     page.hears(Speaker::Model, "The timer did not work.").await;
 
     // With the replacement gone, the fitting it displaced is owed again.
     let told = news(&front.requests()[7]);
     assert!(
         told.starts_with(
-            "<notice>Revising surface `guide` failed: the request to the writer's model was \
-             refused. The surface still shows the document it had before. That document is \
-             laid out for a shape the surface no longer has, so it is being written again to \
-             fit"
+            "<notice>Revising surface `guide` failed: something went wrong while writing. The \
+             surface still shows the document it had before. That document is laid out for a \
+             shape the surface no longer has, so it is being written again to fit"
         ),
         "{told}"
     );
@@ -3645,6 +3644,246 @@ async fn a_fitting_that_follows_a_failed_replacement_is_not_tried_again_when_it_
     );
     assert!(page.shows("guide", GUIDE));
     assert_eq!(page.count_ops(|op| matches!(op, Op::SetContent { .. })), 0);
+}
+
+/// A failure of the writer's model that is not worth a retry and refuses nothing.
+fn garbled() -> ModelError {
+    ModelError::MalformedStream("no event name".to_owned())
+}
+
+#[tokio::test]
+async fn a_replacement_that_is_refused_has_the_document_it_puts_back_left_as_it_is() {
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says_nothing(),
+        says_nothing(),
+        guide_to_the_left("call_2"),
+        says("On the left now."),
+        timer_instead("call_3"),
+        says("A timer instead."),
+        says("The timer did not work."),
+    ]);
+    let writer = Paced::default();
+    let first = writer.response();
+    let second = writer.response();
+    let third = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+    guide_written(page, &front, first).await;
+
+    page.type_line("put it on the left").await;
+    page.hears(Speaker::Model, "On the left now.").await;
+    eventually("the writer to be asked to fit the guide", || {
+        writer.requests().len() == 2
+    })
+    .await;
+    page.type_line("a timer instead").await;
+    page.hears(Speaker::Model, "A timer instead.").await;
+    second.dropped().await;
+    third.fail(bad_key()).await;
+    page.hears(Speaker::Model, "The timer did not work.").await;
+
+    assert_eq!(
+        news(&front.requests()[7]),
+        "<notice>Revising surface `guide` failed: the request to the writer's model was refused. \
+         The surface still shows the document it had before. That document is laid out for a \
+         shape the surface no longer has and is not being written again to fit, so it may not \
+         sit well there. Tell the person that the change did not happen and that the document \
+         may not fit its place well. You can try again with revise_surface in mode \"replace\", \
+         which has the new document laid out for the shape the surface has now.</notice>"
+    );
+    // A fitting would be asked for with the same key.
+    nothing_more_is_written(&writer, 3).await;
+    assert!(page.shows("guide", GUIDE));
+}
+
+#[tokio::test]
+async fn a_document_whose_fitting_was_cut_off_is_not_fitted_again_until_one_is_finished() {
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says_nothing(),
+        says_nothing(),
+        guide_to_the_left("call_2"),
+        says("On the left now."),
+        says("It may look cramped."),
+        vec![
+            places("call_3", &[("guide", region(0.0, 0.0, 0.55, 1.0))]),
+            finish(StopReason::ToolUse),
+        ],
+        says("A touch wider."),
+        timer_instead("call_4"),
+        says("A timer instead."),
+        says("The timer did not work."),
+        vec![
+            amend("call_5", "Make the heading green."),
+            finish(StopReason::ToolUse),
+        ],
+        says("Making it green."),
+        vec![
+            places("call_6", &[("guide", region(0.0, 0.0, 0.3, 1.0))]),
+            finish(StopReason::ToolUse),
+        ],
+        says("Narrower."),
+        says("It is green."),
+        guide_to_the_whole_screen("call_7"),
+        says("The whole screen again."),
+    ]);
+    let writer = Paced::default();
+    let first = writer.response();
+    let fitting = writer.response();
+    let timer = writer.response();
+    let green = writer.response();
+    let green_and_narrow = writer.response();
+    let _fitting_again = writer.response();
+    let mut stage = Stage::start(front.clone(), writer.clone()).await;
+    let page = &mut stage.page;
+    guide_written(page, &front, first).await;
+
+    // The fitting spends its whole limit before it has written a word.
+    page.type_line("put it on the left").await;
+    page.hears(Speaker::Model, "On the left now.").await;
+    fitting.finish(StopReason::MaxTokens).await;
+    page.hears(Speaker::Model, "It may look cramped.").await;
+    let told = news(&front.requests()[5]);
+    assert!(
+        told.starts_with(
+            "<notice>Fitting the document for surface `guide` to the surface's new shape \
+             failed: the writer ran into the length limit before the document was finished."
+        ),
+        "{told}"
+    );
+
+    // An arrangement that would have it fitted says that it is not.
+    page.type_line("a touch wider").await;
+    page.hears(Speaker::Model, "A touch wider.").await;
+    let result = results(&front.requests()[7])[0].0.clone();
+    assert_eq!(result["too_long_to_fit"], json!(["guide"]));
+    assert_eq!(result.get("rewriting_to_fit"), None, "{result}");
+    assert_eq!(result["screen"]["back_to_front"][0]["document"], "complete");
+    nothing_more_is_written(&writer, 2).await;
+
+    // Neither does a replacement that fails and puts the document back.
+    page.type_line("a timer instead").await;
+    page.hears(Speaker::Model, "A timer instead.").await;
+    timer.fail(garbled()).await;
+    page.hears(Speaker::Model, "The timer did not work.").await;
+    let told = news(&front.requests()[10]);
+    assert!(
+        told.contains(
+            "That document is laid out for a shape the surface no longer has and is not being \
+             written again to fit, so it may not sit well there."
+        ),
+        "{told}"
+    );
+    nothing_more_is_written(&writer, 3).await;
+    assert!(page.shows("guide", GUIDE));
+
+    // A change that was asked for is made all the same, and follows the surface's shape.
+    page.type_line("make the heading green").await;
+    page.hears(Speaker::Model, "Making it green.").await;
+    eventually("the writer to be asked for the change", || {
+        writer.requests().len() == 4
+    })
+    .await;
+    page.type_line("narrower").await;
+    page.hears(Speaker::Model, "Narrower.").await;
+    green.dropped().await;
+    let result = results(&front.requests()[14])[0].0.clone();
+    assert_eq!(result["rewriting_to_fit"], json!(["guide"]));
+    assert_eq!(result.get("too_long_to_fit"), None, "{result}");
+    green_and_narrow.write(GREEN_GUIDE).await;
+    green_and_narrow.finish(StopReason::EndTurn).await;
+    page.hears(Speaker::Model, "It is green.").await;
+    assert!(page.shows("guide", GREEN_GUIDE));
+
+    // The document on screen now was written whole, so it can be fitted again.
+    page.type_line("the whole screen again").await;
+    page.hears(Speaker::Model, "The whole screen again.").await;
+    let result = results(&front.requests()[17])[0].0.clone();
+    assert_eq!(result["rewriting_to_fit"], json!(["guide"]));
+    assert_eq!(result.get("too_long_to_fit"), None, "{result}");
+    nothing_more_is_written(&writer, 6).await;
+}
+
+#[tokio::test]
+async fn a_writer_that_spends_its_limit_before_it_writes_is_reported_as_cut_off() {
+    let front = ScriptedModel::new([
+        vec![open_guide("call_1"), finish(StopReason::ToolUse)],
+        says_nothing(),
+        says_nothing(),
+        vec![
+            amend("call_2", "Make the heading green."),
+            finish(StopReason::ToolUse),
+        ],
+        says_nothing(),
+        says("It did not turn green."),
+        timer_instead("call_3"),
+        says_nothing(),
+        says("The timer did not work."),
+        vec![
+            open("call_4", "timer", "Timer", region(0.0, 0.0, 0.5, 1.0)),
+            finish(StopReason::ToolUse),
+        ],
+        says_nothing(),
+        says("Nor did that."),
+    ]);
+    let writer = Paced::default();
+    let first = writer.response();
+    let pens = [writer.response(), writer.response(), writer.response()];
+    let (shell, runtime) =
+        shell_and_runtime(front.clone(), Writer::new(writer).with_retry(NO_DELAY)).await;
+    let troubles = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::clone(&troubles);
+    let runtime = runtime.on_trouble(move |trouble| told.lock().unwrap().push(trouble));
+    let running = tokio::spawn(runtime.run());
+    let mut page = Page::connect(shell.local_addr()).await;
+    guide_written(&mut page, &front, first).await;
+
+    let asked_for = [
+        ("make the heading green", "It did not turn green."),
+        ("a timer instead", "The timer did not work."),
+        ("a timer next to it", "Nor did that."),
+    ];
+    for (pen, (line, answer)) in pens.into_iter().zip(asked_for) {
+        page.type_line(line).await;
+        pen.finish(StopReason::MaxTokens).await;
+        page.hears(Speaker::Model, answer).await;
+    }
+
+    assert_eq!(
+        notices(&front)[1..],
+        [
+            "<notice>Revising surface `guide` failed: the writer ran into the length limit \
+             before the document was finished. The surface still shows the document it had \
+             before. Tell the person that the change did not happen. Do not ask for the same \
+             again with mode \"amend\": that writes the whole document again, and would most \
+             likely run into the same limit. What would help is to replace it with a shorter \
+             one, which you do with revise_surface in mode \"replace\" and a brief that asks for \
+             less. Otherwise leave it as it is.</notice>",
+            "<notice>Revising surface `guide` failed: the writer ran into the length limit \
+             before the document was finished. The surface still shows the document it had \
+             before. Tell the person that the change did not happen. Do not ask for the same \
+             again: it would most likely run into the same limit. What would help is \
+             revise_surface in mode \"replace\" with a brief that asks for less.</notice>",
+            "<notice>Writing the document for surface `timer` failed: the writer ran into the \
+             length limit before the document was finished. The surface now shows only a short \
+             note saying that it could not be written. Tell the person that it did not work. Do \
+             not ask for the same again: it would most likely run into the same limit. What \
+             would help is revise_surface in mode \"replace\" with a brief that asks for less. \
+             Otherwise close the surface.</notice>",
+        ]
+    );
+    assert!(page.shows("guide", GUIDE));
+    let detail = "the model ran into its output limit before it had written any of the document";
+    assert_eq!(
+        *troubles.lock().unwrap(),
+        ["guide", "guide", "timer"].map(|name| Trouble::WritingFailed {
+            surface: id(name),
+            detail: detail.to_owned(),
+        })
+    );
+    shell.shutdown().await;
+    running.await.unwrap().unwrap();
 }
 
 #[tokio::test]

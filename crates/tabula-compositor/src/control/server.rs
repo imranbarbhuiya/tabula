@@ -328,7 +328,15 @@ fn bind_private(path: &Path) -> io::Result<UnixListener> {
     bound
 }
 
+/// Removes the staging directory and the socket in it. A link in its place is not followed: what
+/// it leads to was never this server's to remove.
 fn clear_staging(staging: &Path, staged: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(staging) {
+        Ok(metadata) if !metadata.is_dir() => return Err(in_use(staging, "is not a directory")),
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    }
     for removed in [fs::remove_file(staged), fs::remove_dir(staging)] {
         match removed {
             Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),

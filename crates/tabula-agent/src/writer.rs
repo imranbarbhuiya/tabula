@@ -310,7 +310,8 @@ pub(crate) enum Failure {
     BrokeOff,
     TooSlow,
     Empty,
-    /// The model ran into its output limit where a document that stops short is of no use.
+    /// The model ran into its output limit before it had written anything, or where a document
+    /// that stops short is of no use.
     CutOff,
     Other,
 }
@@ -326,7 +327,7 @@ impl Failure {
             Self::BrokeOff => "the writing broke off before the end",
             Self::TooSlow => "the writer took too long",
             Self::Empty => "the writer wrote nothing",
-            Self::CutOff => "the writing ran into the length limit before the end",
+            Self::CutOff => "the writer ran into the length limit before the document was finished",
             Self::Other => "something went wrong while writing",
         }
     }
@@ -422,13 +423,16 @@ impl Page<'_> {
             self.send().await?;
         }
         if self.sent_any {
-            Ok(outcome)
-        } else {
-            Ok(Outcome::failed(
-                Failure::Empty,
-                "the response held no document",
-            ))
+            return Ok(outcome);
         }
+        // Thinking counts towards the limit, and can use all of it up.
+        Ok(match outcome {
+            Outcome::CutOff => Outcome::failed(
+                Failure::CutOff,
+                "the model ran into its output limit before it had written any of the document",
+            ),
+            _ => Outcome::failed(Failure::Empty, "the response held no document"),
+        })
     }
 }
 

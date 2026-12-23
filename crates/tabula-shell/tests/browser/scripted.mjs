@@ -299,10 +299,102 @@ export async function scripted({ context, report, binary, shot }) {
       },
     );
 
+    // --- a scene the page cannot show ------------------------------------------------------------
+    // The last surface sits nowhere, so the page fails on it with the others already dealt with.
+    const broken = {
+      type: "scene",
+      epoch: "another",
+      scene: { revision: 5, surfaces: [web("early", "<h1>early</h1>"), { ...web("late", ""), placement: null }], focus: null },
+    };
+
+    await report.attempt(
+      "the stage takes no ops after a scene that failed part-way until another scene is whole",
+      "the scene and then the ops for the next revision refused, a whole scene of the same revision taken and the ops after it applied, with one box for each surface",
+      async () => {
+        const s = await open();
+        const seen = await s.page.evaluate(
+          async ({ whole, scene }) => {
+            const { Stage } = await import("/stage.js");
+            const root = document.body.appendChild(document.createElement("div"));
+            const stage = new Stage(root, () => {});
+            const raise = [{ op: "raise", id: "kept" }];
+            const outcome = (act) => {
+              try {
+                act();
+                return "taken";
+              } catch {
+                return "refused";
+              }
+            };
+            const outcomes = [
+              () => stage.apply(0, []),
+              () => stage.reset("first", { ...whole, surfaces: whole.surfaces.slice(0, 1) }),
+              () => stage.reset("another", scene),
+              () => stage.apply(6, raise),
+              () => stage.reset("another", { ...whole, revision: 5 }),
+              () => stage.apply(6, raise),
+            ].map(outcome);
+            const boxes = [...root.children].map((box) => box.dataset.surface);
+            root.remove();
+            return { outcomes: outcomes.join(", "), boxes: boxes.join(", "), revision: stage.revision };
+          },
+          {
+            whole: { revision: 5, surfaces: [web("kept", OLD), web("early", "<h1>early</h1>")], focus: null },
+            scene: broken.scene,
+          },
+        );
+        await s.page.close();
+        return {
+          ok:
+            seen.outcomes === "refused, taken, refused, refused, taken, taken" &&
+            seen.boxes === "kept, early" &&
+            seen.revision === 6,
+          seen,
+        };
+      },
+    );
+
+    await report.attempt(
+      "a page that fails on a scene asks for another at once and shows that one whole",
+      "a second connection with no ops sent, then each surface of its scene once, the one from before in its old frame",
+      async () => {
+        const s = await open();
+        await s.scene(5, [web("kept", OLD)]);
+        const kept = await shownFrame(s.page, "kept");
+        s.tell(broken);
+        await until("the page to connect again", () => (s.greeted.length > 1 ? true : undefined));
+        await s.scene(6, [web("kept", OLD), web("early", "<h1>early</h1>")]);
+        const { surfaces, revision } = await snapshot(s.page);
+        const drawn = surfaces.map((surface) => surface.id).join(", ");
+        await s.page.close();
+        return {
+          ok: s.greeted.length === 2 && drawn === "kept, early" && surfaces[0].serial === kept.serial && revision === 6,
+          seen: `${s.greeted.length} connections; surfaces drawn: ${drawn}; same frame as before: ${surfaces[0].serial === kept.serial}; revision ${revision}`,
+        };
+      },
+    );
+
+    await report.attempt(
+      "a page that fails on every scene it is sent waits longer each time before it connects again",
+      "waits of at least 125, 250, 500 and 1000 ms",
+      async () => {
+        const s = await open();
+        await s.scene(5, [web("kept", OLD)]);
+        s.opening = [broken];
+        const failed = Date.now();
+        s.tell(broken);
+        await until("the page to connect four more times", () => (s.greeted.length > 4 ? true : undefined));
+        await s.page.close();
+        const times = [failed, ...s.greeted.slice(1, 5)];
+        const waits = times.slice(1).map((at, index) => at - times[index]);
+        return { ok: waits.every((wait, index) => wait >= 125 * 2 ** index), seen: `waits of ${waits.join(", ")} ms` };
+      },
+    );
+
     // --- a replacement and the document before it ----------------------------------------------
     await report.attempt(
       "an empty streaming replacement leaves the old document on screen until it has something to show",
-      "the old frame visible while the replacement is empty, gone only after html arrived, with one frame visible at every moment",
+      "the old frame visible while the replacement is empty and while its body holds only whitespace, gone only after more arrived, with one frame visible at every moment",
       async () => {
         const s = await open();
         await s.scene(1, [web("s", OLD)]);
@@ -320,6 +412,11 @@ export async function scripted({ context, report, binary, shot }) {
         await animationFrames(s.page);
         const [during] = (await snapshot(s.page)).surfaces;
         await shot(s.page, "24-empty-replacement");
+        await s.ops({ op: "append_html", id: "s", chunk: "<body>\n  \n" });
+        await replacement.waitForFunction(() => document.body?.firstChild instanceof Text);
+        await animationFrames(replacement, 5);
+        await animationFrames(s.page);
+        const [blank] = (await snapshot(s.page)).surfaces;
 
         await s.ops({ op: "append_html", id: "s", chunk: '<h1 id="new">the replacement</h1>' });
         const next = await frameAfter(s.page, "s", old.serial);
@@ -329,10 +426,15 @@ export async function scripted({ context, report, binary, shot }) {
         const alwaysOne = held.every((entry) => entry.frames.filter((frame) => !frame.unseen).length === 1);
         await s.page.close();
         return {
-          ok: during.serial === old.serial && during.frames === 2 && gone >= applied && alwaysOne && heading === "the replacement",
+          ok:
+            [during, blank].every((surface) => surface.serial === old.serial && surface.frames === 2) &&
+            gone >= applied &&
+            alwaysOne &&
+            heading === "the replacement",
           seen: [
             `while the replacement was empty: ${during.frames} frames, the old one visible: ${during.serial === old.serial}`,
-            `the old frame left ${gone - applied} ms after the first html was passed on`,
+            `with only whitespace in its body: ${blank.frames} frames, the old one visible: ${blank.serial === old.serial}`,
+            `the old frame left ${gone - applied} ms after the heading was passed on`,
             `one frame visible at every moment: ${alwaysOne}`,
             `now showing "${heading}"`,
           ].join("; "),

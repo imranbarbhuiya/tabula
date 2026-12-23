@@ -118,7 +118,8 @@ impl fmt::Debug for Tell {
 /// was a surface's first becomes a short note saying that it could not be written. A writer
 /// that runs into its output limit while it changes a complete document has failed like any
 /// other, because a part must not take the place of the whole. A document written from a brief
-/// keeps what was written of it, and the front model is told that its end is missing.
+/// keeps what was written of it, and the front model is told that its end is missing. When
+/// nothing was, that has failed as well.
 ///
 /// A writer is told the shape of the screen as the shell has it from the pages that are
 /// connected, and a screen of 16:9 until a page has reported one.
@@ -132,8 +133,11 @@ impl fmt::Debug for Tell {
 /// content, as an amendment that nobody asked for. A change the front model asks for while a
 /// document does not suit its surface carries that fitting with it. So does the failure of a
 /// writing that was not to fit the document it puts back: the runtime then fits that document
-/// itself. A fitting by itself that succeeds is not reported to the session, and one that fails
-/// is, and is not tried again. A screen that changes size itself has nothing written again.
+/// itself, unless the writer's request was refused, as the next one would be too. A fitting by
+/// itself that succeeds is not reported to the session, and one that fails is, and is not tried
+/// again. One that ran into the output limit shows that the document is too long to be written
+/// again whole, so the runtime starts no other for that document: the session is told that it
+/// may not suit its surface. A screen that changes size itself has nothing written again.
 ///
 /// Every patch is written against the scene's current revision and applied by the one task
 /// that runs [`Runtime::run`], so none is ever stale.
@@ -165,6 +169,10 @@ struct Document {
     /// finish. Only the end of such a writing changes it. It says nothing while no document of
     /// the surface has been whole, and is not looked at then.
     laid_out_for: Placement,
+    /// Whether a fitting of the whole document ran into the output limit, which one after it
+    /// would do as well. A change that was cut off does not say so, since it may have been the
+    /// change that was too long. Any writing that is finished clears it.
+    too_long_to_fit: bool,
     state: State,
 }
 
@@ -283,6 +291,18 @@ struct Amendment {
     /// Whether that job had taken the complete document off the screen, where it goes back
     /// until the new one starts to arrive.
     put_back: bool,
+}
+
+/// What became of the document of a surface whose size changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    /// The document suits the surface, or there is none to fit.
+    Unneeded,
+    /// A writer was started that lays the document out for the shape the surface has now.
+    Started,
+    /// The document does not suit the surface and is [too long](Document::too_long_to_fit) to
+    /// be fitted, so it stays as it is.
+    TooLong,
 }
 
 /// What a surface goes back to when the writing of its new document fails or is called off.
@@ -481,6 +501,7 @@ impl Runtime {
                     Document {
                         asked: Asked::new(brief),
                         laid_out_for: placement,
+                        too_long_to_fit: false,
                         state: State::Writing(job),
                     },
                 );
@@ -514,11 +535,21 @@ impl Runtime {
                         job.task.abort();
                     }
                 }
-                let mut rewriting = self.resized(&sizes);
-                rewriting.retain(|id| self.fit(id));
+                let mut rewriting = Vec::new();
+                let mut too_long = Vec::new();
+                for id in self.resized(&sizes) {
+                    match self.fit(&id) {
+                        Fit::Unneeded => {}
+                        Fit::Started => rewriting.push(id),
+                        Fit::TooLong => too_long.push(id),
+                    }
+                }
                 let mut result = json!({ "status": "done", "screen": self.screen() });
                 if !rewriting.is_empty() {
                     result["rewriting_to_fit"] = json!(rewriting);
+                }
+                if !too_long.is_empty() {
+                    result["too_long_to_fit"] = json!(too_long);
                 }
                 Ok(result)
             }
@@ -561,8 +592,7 @@ impl Runtime {
         surfaces.map(|surface| surface.id.clone()).collect()
     }
 
-    /// Sees to the document of a surface whose size an arrangement changed. Returns whether a
-    /// writer was started that lays the document out for the shape the surface has now.
+    /// Sees to the document of a surface whose size an arrangement changed.
     ///
     /// What counts is the shape the surface is left with a document for: the one its complete
     /// document is laid out for, or the one the job under way will have laid its document out
@@ -570,7 +600,8 @@ impl Runtime {
     /// fits is looked at again whenever the complete document suits the surface, because that
     /// document is then the one to keep. Otherwise:
     ///
-    /// - A complete document is fitted, as an amendment that changes nothing else.
+    /// - A complete document is fitted, as an amendment that changes nothing else, unless it
+    ///   is known to be too long for that.
     /// - A job that writes from a brief alone starts over from that brief, where its writer
     ///   is told the new shape like any other.
     /// - A job that changes a complete document starts over from that document, with what
@@ -582,10 +613,10 @@ impl Runtime {
     /// A surface that shows the note of a failed document is left alone. Nothing of its
     /// document exists to be fitted, the note sits well at any size, and writing it from its
     /// brief would be trying again, which is the front model's to decide.
-    fn fit(&mut self, id: &SurfaceId) -> bool {
+    fn fit(&mut self, id: &SurfaceId) -> Fit {
         let (Some(surface), Some(document)) = (self.scene.surface(id), self.documents.get(id))
         else {
-            return false;
+            return Fit::Unneeded;
         };
         let now = Size::of(&surface.placement);
         let whole_suits = document.suits(&surface.placement);
@@ -598,22 +629,28 @@ impl Runtime {
             }
         };
         if settled {
-            return false;
+            return Fit::Unneeded;
         }
+        let too_long = document.too_long_to_fit;
         let asked = document.asked.clone();
         match self.whole(id) {
             Some(amendment) if whole_suits && amendment.changes.asked.is_empty() => {
                 self.call_off(id);
-                false
+                Fit::Unneeded
             }
+            Some(amendment) if too_long && amendment.changes.asked.is_empty() => Fit::TooLong,
             Some(mut amendment) => {
                 amendment.changes.refit = !whole_suits;
                 self.write(id, asked, Some(amendment));
-                !whole_suits
+                if whole_suits {
+                    Fit::Unneeded
+                } else {
+                    Fit::Started
+                }
             }
             None => {
                 self.write(id, asked, None);
-                true
+                Fit::Started
             }
         }
     }
@@ -729,6 +766,7 @@ impl Runtime {
         let Some(Document {
             asked: earlier,
             laid_out_for,
+            too_long_to_fit,
             state,
         }) = self.documents.remove(id)
         else {
@@ -806,6 +844,7 @@ impl Runtime {
             Document {
                 asked,
                 laid_out_for,
+                too_long_to_fit,
                 state: State::Writing(job),
             },
         );
@@ -907,14 +946,13 @@ impl Runtime {
 
     /// Settles a surface whose writing has ended, and tells the front model how.
     fn conclude(&mut self, surface: &SurfaceId, outcome: Outcome) {
-        let Some(job) = self.take_job(surface) else {
+        let Some(mut job) = self.take_job(surface) else {
             return;
         };
         job.task.abort();
 
-        let amends = job.changes.is_some();
-        let refit = job.changes.as_ref().is_some_and(|changes| changes.refit);
-        let only_refit = job.changes.as_ref().is_some_and(Changes::only_refit);
+        let changes = job.changes.take();
+        let only_refit = changes.as_ref().is_some_and(Changes::only_refit);
         let cut_off = matches!(outcome, Outcome::CutOff);
         let failure = match outcome {
             Outcome::Failed { failure, raw } => Some((failure, raw)),
@@ -924,7 +962,7 @@ impl Runtime {
             )),
             // A job that changes a complete document writes all of it again. One that stops
             // short would put a part of the document in the place of the whole one.
-            Outcome::CutOff if amends => Some((
+            Outcome::CutOff if changes.is_some() => Some((
                 Failure::CutOff,
                 "the writer ran into its output limit while writing the document again".to_owned(),
             )),
@@ -939,6 +977,7 @@ impl Runtime {
             None => {
                 if let Some(document) = self.documents.get_mut(surface) {
                     document.laid_out_for = job.laid_out_for;
+                    document.too_long_to_fit = false;
                 }
                 if cut_off {
                     format!(
@@ -963,15 +1002,25 @@ impl Runtime {
                     detail: raw,
                 });
                 if self.take_back(surface, job) {
-                    self.restored(surface, failure, refit, only_refit)
+                    if only_refit
+                        && failure == Failure::CutOff
+                        && let Some(document) = self.documents.get_mut(surface)
+                    {
+                        document.too_long_to_fit = true;
+                    }
+                    self.restored(surface, failure, changes.as_ref())
                 } else {
+                    let revise = tools::REVISE_SURFACE;
+                    let again = if failure == Failure::CutOff {
+                        format!("{} Otherwise close the surface.", ask_for_less())
+                    } else {
+                        format!("You can try again with {revise}, or close the surface.")
+                    };
                     format!(
                         "Writing the document for surface `{surface}` failed: {}. The surface \
                          now shows only a short note saying that it could not be written. Tell \
-                         the person that it did not work. You can try again with {}, or close \
-                         the surface.",
+                         the person that it did not work. {again}",
                         failure.phrase(),
-                        tools::REVISE_SURFACE
                     )
                 }
             }
@@ -981,8 +1030,8 @@ impl Runtime {
     }
 
     /// Sees to a surface that a failed job has left with the complete document it had before,
-    /// and gives what the front model is told. `refit` and `only_refit` say whether that job
-    /// was to fit the document, and whether that was all it was to do.
+    /// and gives what the front model is told. `changes` is what that job was to change in the
+    /// document, and `None` when it was to replace it.
     ///
     /// Whether the document suits the surface is judged now, from the shape it is laid out for
     /// and the place the surface has, and not from what the job was started to do: a
@@ -990,19 +1039,23 @@ impl Runtime {
     /// document is fitted at once, as one is after an arrangement, rather than left for the
     /// front model to ask for, which would leave the screen wrong for as long as that took.
     /// Only a job that was not itself to fit is followed by a fitting, and a fitting is a job
-    /// that was, so a writer that keeps failing is asked once more and no further.
+    /// that was, so a writer that keeps failing is asked once more and no further. One whose
+    /// request was refused is not asked even that: a bad key or a spend limit would have the
+    /// fitting refused too.
     fn restored(
         &mut self,
         surface: &SurfaceId,
         failure: Failure,
-        refit: bool,
-        only_refit: bool,
+        changes: Option<&Changes>,
     ) -> String {
+        let refit = changes.is_some_and(|changes| changes.refit);
+        let only_refit = changes.is_some_and(Changes::only_refit);
         let suits = match (self.scene.surface(surface), self.documents.get(surface)) {
             (Some(shown), Some(document)) => document.suits(&shown.placement),
             _ => true,
         };
-        let fitting = !suits && !refit && self.fit(surface);
+        let fitting =
+            !suits && !refit && failure != Failure::Refused && self.fit(surface) == Fit::Started;
         let reason = failure.phrase();
         let revise = tools::REVISE_SURFACE;
         let (happened, tell, again) = if only_refit {
@@ -1010,8 +1063,8 @@ impl Runtime {
                 format!(
                     "Fitting the document for surface `{surface}` to the surface's new shape \
                      failed: {reason}. The surface still shows the document it had before, laid \
-                     out for the old shape, so it may not sit well in the new one. Nothing the \
-                     person asked for was lost."
+                     out for the old shape, so it may not sit well in the new one. The fitting \
+                     was not something the person asked for."
                 ),
                 "Tell the person in a few words that it may not fit its new place well yet.",
                 format!(
@@ -1040,6 +1093,21 @@ impl Runtime {
                 "Tell the person that the change did not happen.",
                 format!("You can try again with {revise}."),
             )
+        } else if !refit {
+            (
+                format!(
+                    "Revising surface `{surface}` failed: {reason}. The surface still shows the \
+                     document it had before. That document is laid out for a shape the surface \
+                     no longer has and is not being written again to fit, so it may not sit well \
+                     there."
+                ),
+                "Tell the person that the change did not happen and that the document may not \
+                 fit its place well.",
+                format!(
+                    "You can try again with {revise} in mode \"replace\", which has the new \
+                     document laid out for the shape the surface has now."
+                ),
+            )
         } else {
             (
                 format!(
@@ -1055,17 +1123,15 @@ impl Runtime {
                 ),
             )
         };
-        // Asked for again, the same change would be cut off at the same place.
-        let again = if failure == Failure::CutOff {
-            format!(
+        let again = match (failure, changes) {
+            (Failure::CutOff, Some(_)) => format!(
                 "Do not ask for the same again with mode \"amend\": that writes the whole \
-                 document again, which this one is too long for, so it would be cut off at the \
-                 same place. What would help is to replace it with a shorter one, which you do \
-                 with {revise} in mode \"replace\" and a brief that asks for less. Otherwise \
-                 leave it as it is."
-            )
-        } else {
-            again
+                 document again, and would most likely run into the same limit. What would help \
+                 is to replace it with a shorter one, which you do with {revise} in mode \
+                 \"replace\" and a brief that asks for less. Otherwise leave it as it is."
+            ),
+            (Failure::CutOff, None) => ask_for_less(),
+            _ => again,
         };
         format!("{happened} {tell} {again}")
     }
@@ -1201,6 +1267,16 @@ impl Runtime {
             )
         }
     }
+}
+
+/// What the front model can do about a document whose writer spent the whole output limit
+/// before it had written any of it.
+fn ask_for_less() -> String {
+    format!(
+        "Do not ask for the same again: it would most likely run into the same limit. What would \
+         help is {} in mode \"replace\" with a brief that asks for less.",
+        tools::REVISE_SURFACE
+    )
 }
 
 /// How long changes are together, in characters.

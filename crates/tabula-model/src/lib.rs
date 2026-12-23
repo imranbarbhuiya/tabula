@@ -27,7 +27,10 @@
 //!    them. After any other stop reason no call runs and none needs a
 //!    result. A result belongs in the user message directly after the turn
 //!    that made its call; one that arrives later is not sent, so pass late
-//!    news to the model as text.
+//!    news to the model as text. A user message that holds only late results
+//!    comes to nothing: never send it on its own, because the request would
+//!    end with an assistant message, or be empty, and the provider rejects
+//!    both.
 //! 5. Act on [`StreamItem::Finish`] when it arrives: the stream's end can
 //!    follow it by a moment while the connection is handed back.
 //! 6. Put what the user said, and any context that changed since the last

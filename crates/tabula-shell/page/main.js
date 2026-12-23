@@ -42,6 +42,17 @@ function reportStage() {
   if (connection.send({ type: "stage", ...size }) === "sent") reported = told;
 }
 
+/**
+ * Opens another connection, which begins with a scene, once the stage could not follow what it
+ * was told.
+ *
+ * @param {unknown} error
+ */
+function catchUp(error) {
+  console.warn("Lost track of the scene, connecting again to catch up.", error);
+  connection.resync();
+}
+
 const socketUrl = new URL("/ws", location.href);
 socketUrl.protocol = location.protocol === "https:" ? "wss:" : "ws:";
 
@@ -66,15 +77,20 @@ const connection = new Connection(
         standing.show(message.text);
         break;
       case "scene":
-        stage.reset(message.epoch, message.scene);
-        connection.settled();
+        try {
+          stage.reset(message.epoch, message.scene);
+          // Only a scene that is on screen counts, so that one which fails every time is asked
+          // for at longer and longer intervals.
+          connection.settled();
+        } catch (error) {
+          catchUp(error);
+        }
         break;
       case "ops":
         try {
           stage.apply(message.revision, message.ops);
         } catch (error) {
-          console.warn("Lost track of the scene, connecting again to catch up.", error);
-          connection.resync();
+          catchUp(error);
         }
         break;
       case "caption":

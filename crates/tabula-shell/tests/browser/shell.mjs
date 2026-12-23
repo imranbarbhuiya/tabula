@@ -344,6 +344,18 @@ export class Scripted {
    * @type {object[]}
    */
   received = [];
+  /**
+   * When each connection the page has made was greeted, on this script's clock.
+   *
+   * @type {number[]}
+   */
+  greeted = [];
+  /**
+   * What the page is sent after the greeting on every connection it makes from now on.
+   *
+   * @type {object[]}
+   */
+  opening = [];
   #socket = null;
 
   /**
@@ -366,6 +378,8 @@ export class Scripted {
           max_stage_side: maxStageSide,
         }),
       );
+      scripted.greeted.push(Date.now());
+      for (const message of scripted.opening) scripted.tell(message);
     });
     await page.goto(url);
     await connected(page);
@@ -377,7 +391,7 @@ export class Scripted {
     this.#socket.send(JSON.stringify(message));
   }
 
-  /** Sends a message that is neither a scene nor ops, such as a caption. */
+  /** Sends a message as it is, such as a caption or a scene the page cannot show. */
   tell(message) {
     this.#say(message);
   }
