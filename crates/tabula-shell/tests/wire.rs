@@ -2,7 +2,9 @@ use std::borrow::Cow;
 
 use serde_json::json;
 use tabula_scene::{Content, Op, Patch, Placement, Region, Revision, Scene, Surface, SurfaceId};
-use tabula_shell::{Caption, ClientMessage, ServerMessage, Speaker, StageSize};
+use tabula_shell::{
+    Caption, ClientMessage, Color, Element, ElementKind, Point, ServerMessage, Speaker, StageSize,
+};
 
 fn id(name: &str) -> SurfaceId {
     SurfaceId::new(name).unwrap()
@@ -245,6 +247,157 @@ fn a_stage_size_round_trips_through_its_pinned_json_form() {
 }
 
 #[test]
+fn a_highlight_round_trips_through_its_pinned_json_form() {
+    assert_pinned(
+        &ServerMessage::Highlight {
+            by: Speaker::Model,
+            surface: id("guide"),
+            bounds: Region::new(0.1, 0.25, 0.4, 0.05).unwrap(),
+        },
+        r#"{
+  "type": "highlight",
+  "by": "model",
+  "surface": "guide",
+  "bounds": {
+    "x": 0.1,
+    "y": 0.25,
+    "w": 0.4,
+    "h": 0.05
+  }
+}"#,
+    );
+}
+
+#[test]
+fn a_report_of_elements_round_trips_through_its_pinned_json_form() {
+    const PINNED: &str = r#"{
+  "type": "elements",
+  "epoch": "5f0c2a9e41d7b386-0",
+  "revision": 12,
+  "surface": "guide",
+  "elements": [
+    {
+      "id": 1,
+      "kind": "heading",
+      "label": "A pot of tea",
+      "bounds": {
+        "x": 0.05,
+        "y": 0.1,
+        "w": 0.4,
+        "h": 0.1
+      }
+    },
+    {
+      "id": 4,
+      "kind": "list_item",
+      "label": "1 · Boil fresh water.",
+      "color": "green",
+      "bounds": {
+        "x": 0.05,
+        "y": 0.25,
+        "w": 0.5,
+        "h": 0.05
+      }
+    }
+  ]
+}"#;
+    let message = ClientMessage::Elements {
+        epoch: "5f0c2a9e41d7b386-0".to_owned(),
+        revision: Revision(12),
+        surface: id("guide"),
+        elements: vec![
+            Element {
+                id: 1,
+                kind: ElementKind::Heading,
+                label: "A pot of tea".to_owned(),
+                color: None,
+                bounds: Region::new(0.05, 0.1, 0.4, 0.1).unwrap(),
+            },
+            Element {
+                id: 4,
+                kind: ElementKind::ListItem,
+                label: "1 · Boil fresh water.".to_owned(),
+                color: Some(Color::Green),
+                bounds: Region::new(0.05, 0.25, 0.5, 0.05).unwrap(),
+            },
+        ],
+    };
+
+    assert_eq!(serde_json::to_string_pretty(&message).unwrap(), PINNED);
+    assert_eq!(
+        serde_json::from_str::<ClientMessage>(PINNED).unwrap(),
+        message
+    );
+}
+
+#[test]
+fn a_point_round_trips_through_its_pinned_json_form() {
+    const PINNED: &str = r#"{
+  "type": "point",
+  "x": 0.25,
+  "y": 0.5
+}"#;
+    let message = ClientMessage::Point(Point { x: 0.25, y: 0.5 });
+
+    assert_eq!(serde_json::to_string_pretty(&message).unwrap(), PINNED);
+    assert_eq!(
+        serde_json::from_str::<ClientMessage>(PINNED).unwrap(),
+        message
+    );
+}
+
+/// The page sends these words and a document is believed only in these, so the two lists have
+/// to be the same one.
+#[test]
+fn every_kind_and_colour_goes_by_the_word_the_page_has_for_it() {
+    let page = include_str!("../page/surface.js");
+    let set = |name: &str| -> Vec<String> {
+        let start = page.find(&format!("const {name} = new Set([")).unwrap();
+        let list = page[start..].split_once('[').unwrap().1;
+        let list = list.split_once(']').unwrap().0;
+        list.split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect()
+    };
+    let kinds = [
+        ElementKind::Heading,
+        ElementKind::Text,
+        ElementKind::ListItem,
+        ElementKind::TableRow,
+        ElementKind::TableCell,
+        ElementKind::Image,
+        ElementKind::Drawing,
+        ElementKind::Shape,
+        ElementKind::Card,
+    ];
+    let colors = [
+        Color::Red,
+        Color::Orange,
+        Color::Yellow,
+        Color::Green,
+        Color::Teal,
+        Color::Blue,
+        Color::Purple,
+        Color::Pink,
+        Color::Brown,
+        Color::Black,
+        Color::Grey,
+        Color::White,
+    ];
+
+    assert_eq!(json!(set("KINDS")), json!(kinds));
+    assert_eq!(json!(set("COLORS")), json!(colors));
+    for (word, kind) in set("KINDS").iter().zip(kinds) {
+        assert_eq!(word.replace('_', " "), kind.to_string());
+    }
+    for (word, color) in set("COLORS").iter().zip(colors) {
+        assert_eq!(*word, color.to_string());
+    }
+}
+
+#[test]
 fn a_text_line_round_trips_through_its_pinned_json_form() {
     const PINNED: &str = r#"{
   "type": "text",
@@ -316,6 +469,40 @@ fn messages_reject_unknown_tags_and_fields() {
             .contains("unknown field")
     );
     assert!(error_of::<ClientMessage>(json!({"type": "text"})).contains("missing field"));
+
+    let element = |change: fn(&mut serde_json::Value)| {
+        let mut element = json!({
+            "id": 1,
+            "kind": "heading",
+            "label": "Tea",
+            "bounds": {"x": 0, "y": 0, "w": 1, "h": 0.1}
+        });
+        change(&mut element);
+        json!({
+            "type": "elements",
+            "epoch": "5f0c2a9e41d7b386-0",
+            "revision": 1,
+            "surface": "guide",
+            "elements": [element]
+        })
+    };
+    assert!(serde_json::from_value::<ClientMessage>(element(|_| {})).is_ok());
+    let refused = |change| error_of::<ClientMessage>(element(change));
+    assert!(refused(|element| element["bounds"]["w"] = json!(0)).contains("greater than zero"));
+    assert!(refused(|element| element["bounds"]["x"] = json!(-3)).contains("within the screen"));
+    assert!(refused(|element| element["bounds"]["x"] = json!(null)).contains("invalid type"));
+    assert!(refused(|element| element["kind"] = json!("button")).contains("unknown variant"));
+    assert!(refused(|element| element["color"] = json!("#f00")).contains("unknown variant"));
+    assert!(refused(|element| element["surface"] = json!("timer")).contains("unknown field"));
+    assert!(error_of::<ClientMessage>(json!({"type": "point", "x": 1})).contains("missing field"));
+    assert!(
+        error_of::<ServerMessage<'_>>(json!({
+            "type": "highlight",
+            "surface": "guide",
+            "bounds": {"x": 0, "y": 0, "w": 1, "h": 1}
+        }))
+        .contains("missing field")
+    );
 
     assert!(error_of::<ServerMessage<'_>>(json!({"type": "standing"})).contains("missing field"));
     assert!(

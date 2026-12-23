@@ -7,7 +7,8 @@
 //! ```
 //!
 //! Open the printed URL in a browser. The address defaults to a free port on the loopback
-//! interface. Lines typed into the page are printed here and echoed back as a caption.
+//! interface. Lines typed into the page are printed here and echoed back as a caption, and what
+//! is clicked on is printed too, as `pointed: <kind> "<label>" on <surface>`.
 //!
 //! With `--step` the demo names each step before taking it, as `next: <step> at revision <n>`,
 //! and takes it once a line arrives on standard input. A script that checks the page holds the
@@ -21,7 +22,7 @@ use std::time::Duration;
 use tabula_scene::{
     AppId, Content, Op, Patch, PatchError, Placement, Region, Scene, Surface, SurfaceId,
 };
-use tabula_shell::{Caption, Shell, ShellConfig, ShellHandle, Speaker};
+use tabula_shell::{Caption, PersonInput, Shell, ShellConfig, ShellHandle, Speaker};
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 
@@ -424,16 +425,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut shell = Shell::bind(addr, ShellConfig { text_mode: true }).await?;
     println!("shell: {}", shell.url());
 
-    let mut lines = shell.lines.take().ok_or("text mode is on")?;
+    let mut inputs = shell.input.take().ok_or("text mode is on")?;
     let echo = shell.handle.clone();
     tokio::spawn(async move {
-        while let Some(line) = lines.recv().await {
-            println!("text: {line}");
-            echo.caption(Caption {
-                speaker: Speaker::User,
-                text: line,
-                is_final: true,
-            });
+        while let Some(input) = inputs.recv().await {
+            match input {
+                PersonInput::Line(line) => {
+                    println!("text: {line}");
+                    echo.caption(Caption {
+                        speaker: Speaker::User,
+                        text: line,
+                        is_final: true,
+                    });
+                }
+                PersonInput::Pointing(pointing) => {
+                    match pointing.found.first().filter(|found| found.hit) {
+                        Some(found) => println!(
+                            "pointed: {} {:?} on {}",
+                            found.element.kind, found.element.label, found.surface
+                        ),
+                        None => println!("pointed: nothing"),
+                    }
+                }
+            }
         }
     });
 

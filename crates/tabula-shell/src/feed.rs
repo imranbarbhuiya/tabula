@@ -1,10 +1,12 @@
 use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
+use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use axum::extract::ws::Utf8Bytes;
-use tabula_scene::{Op, Revision, Scene};
+use tabula_live::Speaker;
+use tabula_scene::{Op, Region, Revision, Scene, SurfaceId};
 use tokio::sync::broadcast;
 
 use crate::protocol::{Caption, ServerMessage};
@@ -16,23 +18,34 @@ const LIVE_CAPACITY: usize = 1024;
 /// it is smaller than this, so a small scene is not serialised again for every op.
 const MIN_BACKLOG_BYTES: usize = 64 * 1024;
 
+/// A run of revisions that follow from one another by the ops pages were sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Epoch {
+    /// Tells this server's epochs from those of any other, such as the one it was restarted
+    /// from.
+    server: u64,
+    /// Counts the scenes that did not follow from the one before.
+    run: u64,
+}
+
+impl fmt::Display for Epoch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:016x}-{}", self.server, self.run)
+    }
+}
+
 /// What pages are sent, already encoded: a snapshot of the scene, the ops applied since it was
 /// taken, what stands beside the scene until it is changed, and the live stream.
 ///
 /// The scene is serialised only when a snapshot is taken, never per patch, so streaming a
 /// document in small chunks costs each chunk its own size.
 pub(crate) struct Feed {
-    /// Tells this server's epochs from those of any other, such as the one it was restarted
-    /// from.
-    server: u64,
     state: Mutex<State>,
     live: broadcast::Sender<Utf8Bytes>,
 }
 
 struct State {
-    /// Counts the scenes that did not follow from the one before by the ops pages were sent.
-    /// Together with `server` it names the epoch.
-    run: u64,
+    epoch: Epoch,
     revision: Revision,
     snapshot: Utf8Bytes,
     backlog: Vec<Utf8Bytes>,
@@ -55,13 +68,15 @@ impl Feed {
         let scene = Scene::default();
         // The standard library seeds every `RandomState` from the system's randomness, which
         // is all an epoch needs: to differ from the last server's, not to be kept secret.
-        let server = RandomState::new().build_hasher().finish();
+        let epoch = Epoch {
+            server: RandomState::new().build_hasher().finish(),
+            run: 0,
+        };
         Self {
-            server,
             state: Mutex::new(State {
-                run: 0,
+                epoch,
                 revision: scene.revision(),
-                snapshot: encode_scene(server, 0, &scene),
+                snapshot: encode_scene(epoch, &scene),
                 backlog: Vec::new(),
                 backlog_bytes: 0,
                 standing: None,
@@ -71,12 +86,16 @@ impl Feed {
         }
     }
 
-    pub(crate) fn applied(&self, ops: &[Op], scene: &Scene) {
+    pub(crate) fn epoch(&self) -> Epoch {
+        self.lock().epoch
+    }
+
+    /// Gives the epoch the scene is in.
+    pub(crate) fn applied(&self, ops: &[Op], scene: &Scene) -> Epoch {
         let mut state = self.lock();
         let revision = scene.revision();
         if state.revision.0.checked_add(1) != Some(revision.0) {
-            self.replace(&mut state, scene);
-            return;
+            return self.replace(&mut state, scene);
         }
 
         let frame = encode(&ServerMessage::Ops {
@@ -87,19 +106,29 @@ impl Feed {
         state.backlog_bytes += frame.len();
         state.backlog.push(frame.clone());
         if state.backlog_bytes > state.snapshot.len().max(MIN_BACKLOG_BYTES) {
-            state.snapshot = encode_scene(self.server, state.run, scene);
+            state.snapshot = encode_scene(state.epoch, scene);
             state.backlog.clear();
             state.backlog_bytes = 0;
         }
         self.broadcast(frame);
+        state.epoch
     }
 
-    pub(crate) fn set_scene(&self, scene: &Scene) {
-        self.replace(&mut self.lock(), scene);
+    /// Gives the epoch that starts with the scene.
+    pub(crate) fn set_scene(&self, scene: &Scene) -> Epoch {
+        self.replace(&mut self.lock(), scene)
     }
 
     pub(crate) fn caption(&self, caption: Caption) {
         self.broadcast(encode(&ServerMessage::Caption(caption)));
+    }
+
+    pub(crate) fn highlight(&self, by: Speaker, surface: SurfaceId, bounds: Region) {
+        self.broadcast(encode(&ServerMessage::Highlight {
+            by,
+            surface,
+            bounds,
+        }));
     }
 
     /// Replaces the standing message on every page, and for pages that connect later.
@@ -136,13 +165,14 @@ impl Feed {
     }
 
     /// Starts a new epoch at `scene`, which every page takes whole whatever it held.
-    fn replace(&self, state: &mut State, scene: &Scene) {
-        state.run += 1;
+    fn replace(&self, state: &mut State, scene: &Scene) -> Epoch {
+        state.epoch.run += 1;
         state.revision = scene.revision();
-        state.snapshot = encode_scene(self.server, state.run, scene);
+        state.snapshot = encode_scene(state.epoch, scene);
         state.backlog.clear();
         state.backlog_bytes = 0;
         self.broadcast(state.snapshot.clone());
+        state.epoch
     }
 
     fn broadcast(&self, frame: Utf8Bytes) {
@@ -161,9 +191,9 @@ pub(crate) fn encode(message: &ServerMessage<'_>) -> Utf8Bytes {
         .into()
 }
 
-fn encode_scene(server: u64, run: u64, scene: &Scene) -> Utf8Bytes {
+fn encode_scene(epoch: Epoch, scene: &Scene) -> Utf8Bytes {
     encode(&ServerMessage::Scene {
-        epoch: Cow::Owned(format!("{server:016x}-{run}")),
+        epoch: Cow::Owned(epoch.to_string()),
         scene: Cow::Borrowed(scene),
     })
 }

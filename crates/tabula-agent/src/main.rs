@@ -76,9 +76,9 @@ async fn run(options: Options) -> Result<ExitCode, Box<dyn Error>> {
         .with_prompt_cache(PromptCache::Prefix);
 
     let mut shell = Shell::bind(options.listen, ShellConfig { text_mode: true }).await?;
-    let lines = shell.lines.take().ok_or("the shell is in text mode")?;
+    let input = shell.input.take().ok_or("the shell is in text mode")?;
     let session = TextProvider::new(front).connect(session_config()).await?;
-    let runtime = Runtime::new(session, shell.handle.clone(), lines, Writer::new(writer))
+    let runtime = Runtime::new(session, shell.handle.clone(), input, Writer::new(writer))
         .on_trouble(|trouble| {
             eprintln!("tabula: {trouble}");
             if matches!(trouble, Trouble::SessionEnded { .. }) {

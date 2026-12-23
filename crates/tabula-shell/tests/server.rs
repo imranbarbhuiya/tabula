@@ -5,7 +5,10 @@ use futures_util::{SinkExt, StreamExt};
 use tabula_scene::{
     Content, Op, OpError, Patch, PatchError, Placement, Region, Revision, Scene, Surface, SurfaceId,
 };
-use tabula_shell::{Caption, ServerMessage, Shell, ShellConfig, ShellHandle, Speaker, StageSize};
+use tabula_shell::{
+    Caption, ClientMessage, Color, Element, ElementKind, PersonInput, Point, Pointing,
+    ServerMessage, Shell, ShellConfig, ShellHandle, Speaker, StageSize,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -47,6 +50,10 @@ fn append(name: &str, chunk: &str) -> Op {
         id: id(name),
         chunk: chunk.to_owned(),
     }
+}
+
+fn line(typed: &str) -> PersonInput {
+    PersonInput::Line(typed.to_owned())
 }
 
 async fn shell(text_mode: bool) -> Shell {
@@ -100,6 +107,8 @@ struct Page {
     captions: Vec<Caption>,
     /// Every standing message the page was sent, the last being the one it shows.
     standing: Vec<Option<String>>,
+    /// Who pointed at which part of which surface, each time the page was sent a highlight.
+    highlights: Vec<(Speaker, SurfaceId, Region)>,
     /// How many scenes the page had received each time it was told, after its greeting, that
     /// text mode had ended.
     told_text_mode_ended: Vec<usize>,
@@ -120,6 +129,7 @@ impl Page {
             scenes_taken: 0,
             captions: Vec::new(),
             standing: Vec::new(),
+            highlights: Vec::new(),
             told_text_mode_ended: Vec::new(),
         };
         page.step().await;
@@ -170,6 +180,11 @@ impl Page {
             }
             ServerMessage::Caption(caption) => self.captions.push(caption),
             ServerMessage::Standing { text } => self.standing.push(text),
+            ServerMessage::Highlight {
+                by,
+                surface,
+                bounds,
+            } => self.highlights.push((by, surface, bounds)),
             ServerMessage::TextModeEnded {} => {
                 self.text_mode = false;
                 self.told_text_mode_ended.push(self.scenes_received);
@@ -726,7 +741,7 @@ async fn a_page_that_falls_behind_is_sent_the_standing_message_again() {
 #[tokio::test]
 async fn text_mode_ends_on_every_page_once_no_one_reads_the_lines() {
     let mut shell = shell(true).await;
-    let lines = shell.lines.take().unwrap();
+    let lines = shell.input.take().unwrap();
     let mut page = Page::connect(shell.local_addr()).await;
     assert!(page.text_mode);
 
@@ -754,7 +769,7 @@ async fn text_mode_ends_on_every_page_once_no_one_reads_the_lines() {
 #[tokio::test]
 async fn a_page_that_falls_behind_still_learns_that_text_mode_ended() {
     let mut shell = shell(true).await;
-    let lines = shell.lines.take().unwrap();
+    let lines = shell.input.take().unwrap();
     let mut runtime = Runtime::new(&shell);
     let mut page = Page::connect(shell.local_addr()).await;
     runtime.apply(vec![Op::Open {
@@ -917,6 +932,441 @@ async fn a_stage_of_no_size_or_of_no_screens_size_is_refused() {
     );
 }
 
+fn region(x: f64, y: f64, w: f64, h: f64) -> Region {
+    Region::new(x, y, w, h).unwrap()
+}
+
+fn element(id: u64, label: &str, bounds: Region) -> Element {
+    Element {
+        id,
+        kind: ElementKind::ListItem,
+        label: label.to_owned(),
+        color: None,
+        bounds,
+    }
+}
+
+/// What a page says is drawn on `surface` in the scene it holds.
+fn drawn(page: &Page, surface: &str, elements: Vec<Element>) -> String {
+    serde_json::to_string(&ClientMessage::Elements {
+        epoch: page.epoch.clone(),
+        revision: page.scene.revision(),
+        surface: id(surface),
+        elements,
+    })
+    .unwrap()
+}
+
+/// The labels the shell has for what is on `surface`, or `None` while it knows of nothing.
+fn labels(shell: &Shell, surface: &str) -> Option<Vec<String>> {
+    let view = shell.handle.view();
+    let elements = view.surface(&id(surface))?.elements.as_ref()?;
+    Some(
+        elements
+            .iter()
+            .map(|element| element.label.clone())
+            .collect(),
+    )
+}
+
+/// Waits until the shell has exactly `wanted` for the labels of what is on `surface`.
+async fn labels_become(shell: &Shell, surface: &str, wanted: Option<&[&str]>) {
+    let wanted = wanted.map(|labels| labels.iter().map(|label| (*label).to_owned()).collect());
+    let known = async {
+        while labels(shell, surface) != wanted {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(PATIENCE, known).await.unwrap_or_else(|_| {
+        panic!(
+            "the elements never became {wanted:?}, they are {:?}",
+            labels(shell, surface)
+        )
+    });
+}
+
+/// Waits until the shell has taken in everything `page` has sent: whatever a page says is taken
+/// in the order it was said, and a line comes out where it can be seen.
+async fn all_taken_in(page: &mut Page, input: &mut tokio::sync::mpsc::Receiver<PersonInput>) {
+    page.send(r#"{"type":"text","line":"that is all"}"#).await;
+    assert_eq!(
+        timeout(PATIENCE, input.recv()).await.unwrap(),
+        Some(line("that is all"))
+    );
+}
+
+/// A page that has said how large its stage is and shows the runtime's scene.
+async fn page_of(shell: &Shell, runtime: &Runtime, width: u32, height: u32) -> Page {
+    let mut page = Page::connect(shell.local_addr()).await;
+    page.reach(runtime.scene.revision()).await;
+    page.send(&format!(
+        r#"{{"type":"stage","width":{width},"height":{height}}}"#
+    ))
+    .await;
+    stage_becomes(shell, StageSize { width, height }).await;
+    page
+}
+
+#[tokio::test]
+async fn a_page_says_what_is_drawn_and_is_held_to_the_limits_of_a_report() {
+    let shell = shell(true).await;
+    let mut runtime = Runtime::new(&shell);
+    let right_half = Placement::Region(region(0.5, 0.0, 0.5, 1.0));
+    runtime.apply(vec![
+        Op::Open {
+            surface: web_surface("notes", "<li>one</li>"),
+        },
+        Op::Place {
+            id: id("notes"),
+            placement: right_half,
+        },
+    ]);
+    let mut page = page_of(&shell, &runtime, 1920, 1080).await;
+    assert_eq!(
+        labels(&shell, "notes"),
+        None,
+        "nothing is known before a report"
+    );
+
+    let red = Element {
+        color: Some(Color::Red),
+        ..element(7, "  one\n\u{7}two ", region(0.6, 0.1, 0.2, 0.1))
+    };
+    let report = drawn(
+        &page,
+        "notes",
+        vec![
+            red,
+            element(7, "the same number again", region(0.6, 0.3, 0.2, 0.1)),
+            element(8, "half outside", region(0.4, 0.4, 0.2, 0.1)),
+            element(9, "all outside", region(0.1, 0.5, 0.2, 0.1)),
+            element(10, &"x".repeat(500), region(0.6, 0.6, 0.2, 0.1)),
+        ],
+    );
+    page.send(&report).await;
+    let long = format!("{}…", "x".repeat(79));
+    labels_become(&shell, "notes", Some(&["one two", "half outside", &long])).await;
+
+    let view = shell.handle.view();
+    let known = view
+        .surface(&id("notes"))
+        .unwrap()
+        .elements
+        .clone()
+        .unwrap();
+    assert_eq!(known[0].color, Some(Color::Red));
+    let kept = known[1].bounds;
+    assert!(
+        (kept.x() - 0.5).abs() < 1e-9 && (kept.w() - 0.1).abs() < 1e-9,
+        "what lies outside the surface is cut off: {kept:?}"
+    );
+
+    let flood = (0..500)
+        .map(|n| element(n, &n.to_string(), region(0.6, 0.1, 0.2, 0.1)))
+        .collect();
+    let report = drawn(&page, "notes", flood);
+    assert!(report.len() < page.max_message_bytes);
+    page.send(&report).await;
+    let first: Vec<String> = (0..64).map(|n| n.to_string()).collect();
+    let first: Vec<&str> = first.iter().map(String::as_str).collect();
+    labels_become(&shell, "notes", Some(&first)).await;
+
+    // A box that is none at all is not a message the shell knows.
+    page.send(&report.replacen("\"w\":0.2", "\"w\":-1", 1))
+        .await;
+    assert_eq!(page.closed().await.0, CloseCode::Policy);
+}
+
+#[tokio::test]
+async fn an_element_keeps_its_number_and_no_other_is_ever_given_it() {
+    let mut shell = shell(true).await;
+    let mut input = shell.input.take().unwrap();
+    let mut runtime = Runtime::new(&shell);
+    runtime.apply(vec![
+        Op::Open {
+            surface: web_surface("notes", "<li>one</li>"),
+        },
+        Op::Open {
+            surface: web_surface("timer", "<li>one</li>"),
+        },
+    ]);
+    let mut page = page_of(&shell, &runtime, 1920, 1080).await;
+    let numbers = |surface: &str| -> Vec<u64> {
+        let view = shell.handle.view();
+        let elements = view.surface(&id(surface)).unwrap().elements.clone();
+        elements.unwrap().iter().map(|element| element.id).collect()
+    };
+    let place = region(0.1, 0.1, 0.2, 0.1);
+
+    let two = vec![element(1, "one", place), element(2, "two", place)];
+    page.send(&drawn(&page, "notes", two.clone())).await;
+    page.send(&drawn(&page, "timer", two.clone())).await;
+    all_taken_in(&mut page, &mut input).await;
+    let (notes, timer) = (numbers("notes"), numbers("timer"));
+    assert!(notes.iter().all(|number| !timer.contains(number)));
+
+    // The second stays, the first goes and another comes.
+    let changed = vec![element(2, "two, now", place), element(3, "three", place)];
+    page.send(&drawn(&page, "notes", changed)).await;
+    all_taken_in(&mut page, &mut input).await;
+    let later = numbers("notes");
+    assert_eq!(later[0], notes[1]);
+    assert!(!notes.contains(&later[1]) && !timer.contains(&later[1]));
+
+    // A new document numbers its elements from the start again, and they are others.
+    runtime.apply(vec![Op::SetContent {
+        id: id("notes"),
+        content: web_surface("notes", "<li>one</li>").content,
+    }]);
+    page.reach(runtime.scene.revision()).await;
+    page.send(&drawn(&page, "notes", two)).await;
+    all_taken_in(&mut page, &mut input).await;
+    let replaced = numbers("notes");
+    assert!(
+        replaced
+            .iter()
+            .all(|number| !notes.contains(number) && !later.contains(number)),
+        "{replaced:?}"
+    );
+    assert_eq!(numbers("timer"), timer);
+}
+
+#[tokio::test]
+async fn a_report_of_a_document_that_has_been_replaced_is_dropped() {
+    let mut shell = shell(true).await;
+    let mut input = shell.input.take().unwrap();
+    let mut runtime = Runtime::new(&shell);
+    runtime.apply(vec![Op::Open {
+        surface: streaming_surface("notes", "<li>one</li>"),
+    }]);
+    let mut page = page_of(&shell, &runtime, 1920, 1080).await;
+    let place = region(0.1, 0.1, 0.2, 0.1);
+    let first = drawn(&page, "notes", vec![element(1, "one", place)]);
+    page.send(&first).await;
+    labels_become(&shell, "notes", Some(&["one"])).await;
+
+    // A document that grows is still the same one, and so is one that is finished.
+    runtime.apply(vec![append("notes", "<li>two</li>")]);
+    runtime.apply(vec![Op::FinishHtml { id: id("notes") }]);
+    assert_eq!(labels(&shell, "notes"), Some(vec!["one".to_owned()]));
+    page.send(&first).await;
+    all_taken_in(&mut page, &mut input).await;
+    assert_eq!(labels(&shell, "notes"), Some(vec!["one".to_owned()]));
+
+    runtime.apply(vec![Op::SetContent {
+        id: id("notes"),
+        content: web_surface("notes", "<li>other</li>").content,
+    }]);
+    assert_eq!(
+        labels(&shell, "notes"),
+        None,
+        "what the old document drew is forgotten with it"
+    );
+    page.send(&first).await;
+    all_taken_in(&mut page, &mut input).await;
+    assert_eq!(labels(&shell, "notes"), None);
+
+    page.reach(runtime.scene.revision()).await;
+    page.send(&drawn(&page, "notes", vec![element(1, "other", place)]))
+        .await;
+    labels_become(&shell, "notes", Some(&["other"])).await;
+
+    // The scene is replaced, and starts counting again from a revision the page is past.
+    let stale = drawn(&page, "notes", vec![element(1, "stale", place)]);
+    let mut restored = Runtime::new(&shell);
+    restored.apply_unreported(vec![Op::Open {
+        surface: web_surface("notes", "<li>restored</li>"),
+    }]);
+    shell.handle.set_scene(&restored.scene);
+    assert_eq!(labels(&shell, "notes"), None);
+    page.send(&stale).await;
+    all_taken_in(&mut page, &mut input).await;
+    assert_eq!(
+        labels(&shell, "notes"),
+        None,
+        "a report of another epoch says nothing, whatever its revision"
+    );
+
+    // A surface that is not there has nothing on it, and saying so costs nothing.
+    let elsewhere = first.replace("\"notes\"", "\"nowhere\"");
+    page.send(&elsewhere).await;
+    all_taken_in(&mut page, &mut input).await;
+    assert!(shell.handle.view().surface(&id("nowhere")).is_none());
+}
+
+#[tokio::test]
+async fn a_surface_that_moves_takes_its_elements_along() {
+    let mut shell = shell(true).await;
+    let mut input = shell.input.take().unwrap();
+    let mut runtime = Runtime::new(&shell);
+    runtime.apply(vec![Op::Open {
+        surface: web_surface("notes", "<li>one</li>"),
+    }]);
+    let mut page = page_of(&shell, &runtime, 1920, 1080).await;
+    let before = drawn(
+        &page,
+        "notes",
+        vec![element(1, "one", region(0.2, 0.4, 0.2, 0.1))],
+    );
+    page.send(&before).await;
+    labels_become(&shell, "notes", Some(&["one"])).await;
+
+    runtime.apply(vec![Op::Place {
+        id: id("notes"),
+        placement: Placement::Region(region(0.5, 0.5, 0.5, 0.5)),
+    }]);
+
+    let bounds = |shell: &Shell| {
+        let view = shell.handle.view();
+        view.surface(&id("notes"))
+            .unwrap()
+            .elements
+            .as_ref()
+            .unwrap()[0]
+            .bounds
+    };
+    let close = |a: Region, b: Region| {
+        [
+            (a.x(), b.x()),
+            (a.y(), b.y()),
+            (a.w(), b.w()),
+            (a.h(), b.h()),
+        ]
+        .iter()
+        .all(|(a, b)| (a - b).abs() < 1e-9)
+    };
+    let carried = bounds(&shell);
+    assert!(close(carried, region(0.6, 0.7, 0.1, 0.05)), "{carried:?}");
+
+    // A report from before the move would put it back where it was.
+    page.send(&before).await;
+    all_taken_in(&mut page, &mut input).await;
+    assert!(close(bounds(&shell), carried));
+}
+
+#[tokio::test]
+async fn with_several_pages_the_elements_are_those_of_the_page_whose_stage_counts() {
+    let shell = shell(true).await;
+    let mut runtime = Runtime::new(&shell);
+    runtime.apply(vec![Op::Open {
+        surface: web_surface("notes", "<li>one</li>"),
+    }]);
+    let place = region(0.1, 0.1, 0.2, 0.1);
+    let mut television = page_of(&shell, &runtime, 1920, 1080).await;
+    let on_television = drawn(&television, "notes", vec![element(1, "wide", place)]);
+    television.send(&on_television).await;
+    labels_become(&shell, "notes", Some(&["wide"])).await;
+
+    // The window has said how large it is and not yet what it draws.
+    let mut window = page_of(&shell, &runtime, 800, 600).await;
+    assert_eq!(labels(&shell, "notes"), None);
+    let on_window = drawn(&window, "notes", vec![element(1, "narrow", place)]);
+    window.send(&on_window).await;
+    labels_become(&shell, "notes", Some(&["narrow"])).await;
+
+    // Pointing at the television makes it the page that counts, for the stage as well.
+    television
+        .send(r#"{"type":"point","x":0.15,"y":0.15}"#)
+        .await;
+    labels_become(&shell, "notes", Some(&["wide"])).await;
+    assert_eq!(shell.handle.stage_size(), Some(TELEVISION));
+    assert!((shell.handle.view().aspect - TELEVISION.aspect()).abs() < 1e-9);
+
+    // It leaves, and the window's word counts again.
+    television.socket.close(None).await.unwrap();
+    television.ended().await;
+    labels_become(&shell, "notes", Some(&["narrow"])).await;
+
+    // The last page leaves, and what it drew is still taken to be on the screen until the
+    // document is another one.
+    window.socket.close(None).await.unwrap();
+    window.ended().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(labels(&shell, "notes"), Some(vec!["narrow".to_owned()]));
+    runtime.apply(vec![Op::SetContent {
+        id: id("notes"),
+        content: web_surface("notes", "<li>other</li>").content,
+    }]);
+    assert_eq!(labels(&shell, "notes"), None);
+}
+
+#[tokio::test]
+async fn pointing_marks_what_lies_there_and_reaches_the_runtime_ahead_of_the_line_after_it() {
+    let mut shell = shell(true).await;
+    let mut input = shell.input.take().unwrap();
+    let mut runtime = Runtime::new(&shell);
+    runtime.apply(vec![Op::Open {
+        surface: web_surface("notes", "<li>one</li>"),
+    }]);
+    let mut page = page_of(&shell, &runtime, 1920, 1080).await;
+    let mut other = page_of(&shell, &runtime, 1920, 1080).await;
+    let place = region(0.1, 0.1, 0.2, 0.1);
+    let report = drawn(&page, "notes", vec![element(1, "one", place)]);
+    page.send(&report).await;
+
+    page.send(r#"{"type":"point","x":0.15,"y":0.15}"#).await;
+    page.send(r#"{"type":"text","line":"make this bigger"}"#)
+        .await;
+
+    let Some(PersonInput::Pointing(Pointing { at, surface, found })) =
+        timeout(PATIENCE, input.recv()).await.unwrap()
+    else {
+        panic!("the pointing should come first");
+    };
+    assert_eq!(at, Point { x: 0.15, y: 0.15 });
+    assert_eq!(surface, Some(id("notes")));
+    assert_eq!(found.len(), 1);
+    assert!(found[0].hit && found[0].element.label == "one");
+    assert_eq!(
+        timeout(PATIENCE, input.recv()).await.unwrap(),
+        Some(line("make this bigger"))
+    );
+
+    // Every page marks it, since all of them show the same screen.
+    for page in [&mut page, &mut other] {
+        page.until(|page| !page.highlights.is_empty()).await;
+        assert_eq!(page.highlights, [(Speaker::User, id("notes"), place)]);
+    }
+
+    // Beside it there is nothing to mark, and the runtime is told what is nearest.
+    page.send(r#"{"type":"point","x":0.15,"y":0.25}"#).await;
+    let Some(PersonInput::Pointing(beside)) = timeout(PATIENCE, input.recv()).await.unwrap() else {
+        panic!("a pointing should arrive");
+    };
+    assert!(beside.found.len() == 1 && !beside.found[0].hit);
+    shell.handle.highlight(id("notes"), place);
+    page.until(|page| page.highlights.len() > 1).await;
+    assert_eq!(
+        page.highlights[1..],
+        [(Speaker::Model, id("notes"), place)],
+        "the only other mark is the model's"
+    );
+}
+
+#[tokio::test]
+async fn a_place_that_is_not_on_the_stage_is_refused_and_so_is_pointing_without_text_mode() {
+    let shell_in_text_mode = shell(true).await;
+    for place in [r#""x":1.01,"y":0.5"#, r#""x":0.5,"y":-0.1"#] {
+        let mut page = Page::connect(shell_in_text_mode.local_addr()).await;
+        page.send(&format!(r#"{{"type":"point",{place}}}"#)).await;
+        assert_eq!(
+            page.closed().await,
+            (
+                CloseCode::Policy,
+                "a point is a share of the stage, between 0 and 1 each way".to_owned()
+            )
+        );
+    }
+
+    let without = shell(false).await;
+    let mut page = Page::connect(without.local_addr()).await;
+    page.send(r#"{"type":"point","x":0.5,"y":0.5}"#).await;
+    assert_eq!(
+        page.closed().await,
+        (CloseCode::Policy, "text mode is off".to_owned())
+    );
+}
+
 /// Where the stage ends when the input is on the page is for a browser to say, and the browser
 /// checks do. What they cannot see, running in an engine that has it, is a rule that leans on
 /// `:has()`: an engine without it would drop the rule and lay the stage under the input.
@@ -935,20 +1385,20 @@ async fn typed_lines_reach_the_runtime_in_text_mode() {
     let mut shell = shell(true).await;
     let mut first = Page::connect(shell.local_addr()).await;
     let mut second = Page::connect(shell.local_addr()).await;
-    let lines = shell.lines.as_mut().unwrap();
+    let lines = shell.input.as_mut().unwrap();
 
     first
         .send(r#"{"type":"text","line":"set a timer for five minutes"}"#)
         .await;
     assert_eq!(
-        timeout(PATIENCE, lines.recv()).await.unwrap().as_deref(),
-        Some("set a timer for five minutes")
+        timeout(PATIENCE, lines.recv()).await.unwrap(),
+        Some(line("set a timer for five minutes"))
     );
 
     second.send(r#"{"type":"text","line":"thanks"}"#).await;
     assert_eq!(
-        timeout(PATIENCE, lines.recv()).await.unwrap().as_deref(),
-        Some("thanks")
+        timeout(PATIENCE, lines.recv()).await.unwrap(),
+        Some(line("thanks"))
     );
 }
 
@@ -956,7 +1406,7 @@ async fn typed_lines_reach_the_runtime_in_text_mode() {
 async fn lines_nobody_reads_hold_up_neither_the_scene_nor_each_other() {
     let mut shell = shell(true).await;
     let mut runtime = Runtime::new(&shell);
-    let mut lines = shell.lines.take().unwrap();
+    let mut lines = shell.input.take().unwrap();
     let mut page = Page::connect(shell.local_addr()).await;
 
     // More than the runtime's queue holds, so the server is left with one it cannot hand over.
@@ -982,10 +1432,10 @@ async fn lines_nobody_reads_hold_up_neither_the_scene_nor_each_other() {
     page.reach(runtime.scene.revision()).await;
     assert_eq!(page.scene, runtime.scene);
 
-    for line in &typed {
+    for typed in &typed {
         assert_eq!(
-            timeout(PATIENCE, lines.recv()).await.unwrap().as_ref(),
-            Some(line)
+            timeout(PATIENCE, lines.recv()).await.unwrap(),
+            Some(line(typed))
         );
     }
 }
@@ -993,7 +1443,7 @@ async fn lines_nobody_reads_hold_up_neither_the_scene_nor_each_other() {
 #[tokio::test]
 async fn a_message_over_the_limit_the_greeting_names_ends_the_connection() {
     let mut shell = shell(true).await;
-    let mut lines = shell.lines.take().unwrap();
+    let mut lines = shell.input.take().unwrap();
     let message_of = |bytes: usize| {
         let line = "a".repeat(bytes - r#"{"type":"text","line":""}"#.len());
         format!(r#"{{"type":"text","line":"{line}"}}"#)
@@ -1003,7 +1453,9 @@ async fn a_message_over_the_limit_the_greeting_names_ends_the_connection() {
     let limit = page.max_message_bytes;
     assert_eq!(limit, 64 * 1024);
     page.send(&message_of(limit)).await;
-    let line = timeout(PATIENCE, lines.recv()).await.unwrap().unwrap();
+    let Some(PersonInput::Line(line)) = timeout(PATIENCE, lines.recv()).await.unwrap() else {
+        panic!("a typed line should arrive as one");
+    };
     assert_eq!(line.len() + r#"{"type":"text","line":""}"#.len(), limit);
 
     page.send(&message_of(limit + 1)).await;
@@ -1014,7 +1466,7 @@ async fn a_message_over_the_limit_the_greeting_names_ends_the_connection() {
 #[tokio::test]
 async fn a_typed_line_is_refused_when_text_mode_is_off() {
     let shell = shell(false).await;
-    assert!(shell.lines.is_none());
+    assert!(shell.input.is_none());
 
     let mut page = Page::connect(shell.local_addr()).await;
     assert!(!page.text_mode);
@@ -1195,6 +1647,7 @@ async fn the_page_and_everything_it_imports_are_served() {
         [
             "/captions.js",
             "/connection.js",
+            "/pointer.js",
             "/stage.js",
             "/surface.js",
             "/text-line.js"
@@ -1272,7 +1725,7 @@ async fn a_navigation_a_surface_starts_is_answered_with_no_content() {
 #[tokio::test]
 async fn shutting_down_closes_pages_and_ends_the_lines() {
     let mut shell = shell(true).await;
-    let mut lines = shell.lines.take().unwrap();
+    let mut lines = shell.input.take().unwrap();
     let mut page = Page::connect(shell.local_addr()).await;
 
     timeout(PATIENCE, shell.shutdown()).await.unwrap();
@@ -1360,7 +1813,7 @@ async fn cut_off(mut stalled: TcpStream) {
 #[tokio::test]
 async fn shutting_down_does_not_wait_for_a_request_that_never_ends() {
     let mut shell = shell(true).await;
-    let mut lines = shell.lines.take().unwrap();
+    let mut lines = shell.input.take().unwrap();
     let stalled = half_sent_request(shell.local_addr()).await;
 
     timeout(PATIENCE, shell.shutdown())
@@ -1374,7 +1827,7 @@ async fn shutting_down_does_not_wait_for_a_request_that_never_ends() {
 #[tokio::test]
 async fn dropping_the_shell_cuts_off_a_request_that_never_ends() {
     let mut shell = shell(true).await;
-    let mut lines = shell.lines.take().unwrap();
+    let mut lines = shell.input.take().unwrap();
     let stalled = half_sent_request(shell.local_addr()).await;
 
     drop(shell);

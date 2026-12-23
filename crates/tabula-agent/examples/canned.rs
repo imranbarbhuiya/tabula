@@ -8,20 +8,23 @@
 //!
 //! Open the printed URL and type anything. The first line is answered with a tea guide that is
 //! written onto the screen as you watch, the second with a timer beside it. The guide is moved
-//! aside for the timer, which changes its shape, so it is written again to fit. The script
-//! holds no more than that, so a third line fails the session: the page says so in a message
+//! aside for the timer, which changes its shape, so it is written again to fit. Click on a step
+//! of the guide and type anything, and that step is written in green. The script holds no more
+//! than that, so a third line without a click fails the session: the page says so in a message
 //! that stays, takes the input away and keeps showing the screen. Ctrl-C stops the example.
 //! The address defaults to a free port on the loopback interface.
 
+use std::collections::VecDeque;
 use std::error::Error;
 use std::net::SocketAddr;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tabula_agent::{Runtime, TextProvider, Writer, serve, session_config};
 use tabula_live::Provider;
 use tabula_model::{
-    Block, Model, ModelFuture, Request, ResponseStream, ScriptedModel, StopReason, StreamItem,
+    Block, Model, ModelError, ModelFuture, Request, ResponseStream, StopReason, StreamItem,
     ToolCall, Usage,
 };
 use tabula_shell::{Shell, ShellConfig};
@@ -32,6 +35,10 @@ use tokio::time::sleep;
 /// Together they make the guide take two to three seconds, long enough to watch it grow.
 const PIECE_CHARS: usize = 16;
 const PIECE_INTERVAL: Duration = Duration::from_millis(30);
+
+/// How long the writer of a change to a step takes to begin, so that there is time to see which
+/// step was pointed out.
+const THOUGHT: Duration = Duration::from_secs(2);
 
 const GUIDE: &str = r#"<!doctype html>
 <html lang="en">
@@ -114,6 +121,20 @@ fn fitted_guide() -> String {
         .replacen("li { margin: 0.4em 0; }", "li { margin: 1.1em 0; }", 1)
 }
 
+/// The step of the guide that a change is about, as its writer is told it.
+fn step_meant(asked: &str) -> Option<&str> {
+    let (_, about) = asked.split_once("one thing in the document: the list item \"")?;
+    about.split_once('"').map(|(step, _)| step)
+}
+
+/// The document a writer was given to change, with one of its steps in green.
+fn with_a_green_step(asked: &str, step: &str) -> Option<String> {
+    let (_, document) = asked.split_once("<current_document>\n")?;
+    let (document, _) = document.split_once("\n</current_document>")?;
+    let green = format!("<li style=\"color: #6ee7b7\">{step}");
+    Some(document.replacen(&format!("<li>{step}"), &green, 1))
+}
+
 /// A writer that knows two documents, and sends the one its request asks for a few characters
 /// at a time.
 struct CannedWriter;
@@ -137,10 +158,22 @@ impl Model for CannedWriter {
                 println!("writer: {place}");
             }
         }
+        let step = asked.iter().find_map(|text| {
+            let step = step_meant(text)?;
+            println!("change: a green step, {step:?}");
+            with_a_green_step(text, step)
+        });
         let amends = asked.iter().any(|text| text.contains("<current_document>"));
         // The guide first comes in a code fence, as a model's document sometimes does although
         // it was asked not to.
-        let reply = if asks_for_a_timer {
+        let thought = if step.is_some() {
+            THOUGHT
+        } else {
+            Duration::ZERO
+        };
+        let reply = if let Some(guide) = step {
+            guide
+        } else if asks_for_a_timer {
             TIMER.to_owned()
         } else if amends {
             fitted_guide()
@@ -150,6 +183,7 @@ impl Model for CannedWriter {
 
         let (sender, items) = mpsc::channel(8);
         tokio::spawn(async move {
+            sleep(thought).await;
             let characters: Vec<char> = reply.chars().collect();
             for piece in characters.chunks(PIECE_CHARS) {
                 let delta = StreamItem::TextDelta(piece.iter().collect());
@@ -191,11 +225,76 @@ fn calls(words: &str, calls: Vec<(&str, Value)>) -> Vec<StreamItem> {
     items
 }
 
+/// Answers each request with the next of its replies, and a line about a step that was pointed
+/// at with a change to that step.
+struct CannedFront(Mutex<VecDeque<Vec<StreamItem>>>);
+
+/// The number of the element a line was typed about, when it is on the guide.
+fn element_meant(news: &str) -> Option<u64> {
+    let (_, element) = news.split_once("(element ")?;
+    let (number, rest) = element.split_once(' ')?;
+    let on_the_guide = rest.starts_with("on surface `guide`");
+    number.parse().ok().filter(|_| on_the_guide)
+}
+
+impl Model for CannedFront {
+    fn stream(&self, request: Request) -> ModelFuture<'_> {
+        let news: Vec<&str> = request
+            .messages
+            .last()
+            .into_iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                Block::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        // What the front model is told, for whoever checks that it is what was clicked on.
+        println!("front: {:?}", news.join(" "));
+        let mut replies = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(element) = news.iter().find_map(|text| element_meant(text)) {
+            let change = [
+                calls(
+                    "This one, in green.",
+                    vec![
+                        ("highlight", json!({ "element": element })),
+                        (
+                            "revise_surface",
+                            json!({
+                                "id": "guide",
+                                "mode": "amend",
+                                "brief": "Write this one in green.",
+                                "element": element
+                            }),
+                        ),
+                    ],
+                ),
+                says("It is on its way."),
+                says("Green now."),
+            ];
+            for reply in change.into_iter().rev() {
+                replies.push_front(reply);
+            }
+        }
+        let reply = replies.pop_front();
+        drop(replies);
+        Box::pin(async move {
+            let reply = reply.ok_or(ModelError::ScriptExhausted)?;
+            let (sender, items) = mpsc::channel(reply.len().max(1));
+            for item in reply {
+                // There is room for every item, and the receiver is right here.
+                let _ = sender.try_send(Ok(item));
+            }
+            Ok(ResponseStream { items })
+        })
+    }
+}
+
 /// What the front model says and does: one answer to each of two lines, each followed by a
 /// word once its document is on screen. The guide is written a second time because the
 /// arrangement gave it a new shape, which the front model is not asked about.
-fn front() -> ScriptedModel {
-    ScriptedModel::new([
+fn front() -> CannedFront {
+    CannedFront(Mutex::new(VecDeque::from([
         calls(
             "Putting up a tea guide.",
             vec![(
@@ -234,7 +333,7 @@ fn front() -> ScriptedModel {
         ),
         says("Five minutes, counting down."),
         says("The timer is running."),
-    ])
+    ])))
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -244,12 +343,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         None => SocketAddr::from(([127, 0, 0, 1], 0)),
     };
     let mut shell = Shell::bind(addr, ShellConfig { text_mode: true }).await?;
-    let lines = shell.lines.take().ok_or("text mode is on")?;
+    let input = shell.input.take().ok_or("text mode is on")?;
     let session = TextProvider::new(front()).connect(session_config()).await?;
     let runtime = Runtime::new(
         session,
         shell.handle.clone(),
-        lines,
+        input,
         Writer::new(CannedWriter),
     )
     .on_trouble(|trouble| eprintln!("canned: {trouble}"));

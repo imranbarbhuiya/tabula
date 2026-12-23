@@ -1023,6 +1023,30 @@ async fn a_notice_that_arrives_while_calls_are_open_goes_with_their_results() {
 }
 
 #[tokio::test]
+async fn what_the_person_pointed_at_goes_to_the_model_with_the_line_and_not_into_the_transcript() {
+    let model = ScriptedModel::new([
+        vec![text("Bigger."), finish(StopReason::EndTurn)],
+        vec![text("I see."), finish(StopReason::EndTurn)],
+    ]);
+    let mut session = connect(model.clone()).await;
+    let line = "<pointing>They pointed at the heading.</pointing>\nmake this bigger";
+
+    say(&session, line).await;
+    expect(&mut session, [heard("make this bigger")]).await;
+    expect(&mut session, spoken(&["Bigger."])).await;
+    assert_eq!(
+        model.requests()[0].messages.last(),
+        Some(&user(vec![said(line)]))
+    );
+
+    // Someone who types the tag themselves has said it.
+    let typed = "<pointing>that</pointing> make it bigger";
+    say(&session, typed).await;
+    expect(&mut session, [heard(typed)]).await;
+    expect(&mut session, spoken(&["I see."])).await;
+}
+
+#[tokio::test]
 async fn audio_video_and_blank_lines_are_ignored() {
     let model = ScriptedModel::new([vec![text("Hello."), finish(StopReason::EndTurn)]]);
     let mut session = connect(model.clone()).await;

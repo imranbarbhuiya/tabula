@@ -13,6 +13,7 @@ use tabula_model::{
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
+use crate::pointing;
 use crate::release;
 use crate::retry::RetryPolicy;
 
@@ -71,6 +72,9 @@ const NOTICE_FRAMING: &str = "A passage wrapped in <notice> tags is the system t
 ///   model answers it. A line typed while the model is still answering cuts that answer off, as
 ///   speaking over it would: what was said by then stays in the conversation, and thinking
 ///   that had led to nothing more does not. A blank line is ignored, and so is a blank notice.
+///   A line may open with a passage about what the person pointed at, wrapped in `<pointing>`
+///   tags and ended by a line break. The model gets it with the line, as one message, and the
+///   transcript leaves it out, since nobody said it.
 /// - [`Input::Notice`] reaches the model wrapped in `<notice>` tags, in the same message as
 ///   whatever else is waiting, and the model answers it too. It never cuts an answer off: it is
 ///   taken up when the answer ends.
@@ -546,7 +550,7 @@ impl Conversation {
                 }
                 self.emit(Event::Transcript {
                     speaker: Speaker::User,
-                    text: line.clone(),
+                    text: pointing::said(&line).to_owned(),
                     is_final: true,
                 })
                 .await?;

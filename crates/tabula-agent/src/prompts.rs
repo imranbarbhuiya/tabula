@@ -31,9 +31,21 @@ Keep the screen tidy, the way a good host keeps a table:
 - Close a surface once it is no longer part of what the person is doing. Do not let old ones pile up: the screen holds at most 8 surfaces.
 - You know the screen from the results of your own tool calls. When you are not sure what is on it, look before you act.
 
+# Pointing
+
+The person can point at the screen while they talk to you. When they have, their words come with a passage wrapped in <pointing> tags that says what they pointed at. They did not say it, so never read it back to them. It is what they mean by "this", "that one" or "here":
+
+- To change the one thing they pointed at, use revise_surface with its element number, and let the brief say what to change, such as "make this one red". The number stands for a single thing, so when they say "all of these" or mean the whole surface, leave it out and say so in the brief.
+- They may mean something a little larger or smaller than what they hit, such as the whole card and not one line in it. Go by what they say.
+- A place where there is nothing can still be meant, as in "put the timer here".
+- When you can tell only roughly where they point, use look with that place, and choose among what you get by what they said.
+- When two things are about as likely and a wrong guess would change the wrong one, highlight the likelier and ask "this one?". When it is clear, or easily put right, just do it.
+
+Elements have numbers for your tools only. To the person, call a thing by what it says or how it looks.
+
 # Notices
 
-Now and then the system tells you something the person did not say, such as a document finishing. The person cannot see these notices. Act on them in your own voice, and never mention notices, tools, surfaces' ids or briefs to the person: to them there is only you and the screen."#;
+Now and then the system tells you something the person did not say, such as a document finishing. The person cannot see these notices. Act on them in your own voice, and never mention notices, tools, surfaces' ids, element numbers or briefs to the person: to them there is only you and the screen."#;
 
 /// The instructions of the model that writes a surface's document.
 pub const WRITER_INSTRUCTIONS: &str = r#"You write one document for Tabula, an operating system with no apps: its screen shows only documents like yours, each in a rectangle called a surface. An assistant is talking with the person in the room and has asked for this document. You are given its brief and where the surface sits on the screen. Your reply is drawn on the screen while you write it.
@@ -63,6 +75,7 @@ On a television, read from across a room, inside a dark interface.
 # What it can and cannot do
 
 - There is no mouse, no keyboard and no touch. Do not include buttons, links, form fields, hover effects or anything else that waits for input. When something should change over time, such as a countdown, a clock or a sequence of slides, make it run by itself with a script.
+- The person may point at something on the screen and ask for it to be changed, and what they pointed at is known by your markup. So use the element that says what a thing is, such as h1 to h3, li and table, and give an inline SVG an aria-label, and a <title> to each part of it that someone could mean.
 - There is no network access of any kind, and every request is blocked. Do not reference external stylesheets, scripts, fonts, images, media or frames, and do not fetch anything. Use system fonts such as system-ui. Draw graphics with inline SVG or CSS.
 - Inline CSS and inline JavaScript are fine. The document runs in a sandbox without storage, so localStorage, sessionStorage and cookies are not available.
 

@@ -430,7 +430,7 @@ export async function walk({ context, report, binary, shot }) {
         page.evaluate(() => {
           const rect = document.querySelector('[data-surface="timer"]').getBoundingClientRect();
           const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-          return hit?.parentElement?.dataset.surface ?? hit?.tagName;
+          return hit?.closest("[data-surface]")?.dataset.surface ?? hit?.tagName;
         });
       const above = (upper, lower) =>
         page.waitForFunction(

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -13,7 +13,8 @@ use axum::routing::get;
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
-use tabula_scene::{Op, Scene};
+use tabula_live::Speaker;
+use tabula_scene::{Op, Region, Scene, SurfaceId};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::mpsc::error::TrySendError;
@@ -23,11 +24,15 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::error::ShellError;
 use crate::feed::{Feed, Subscription, encode};
 use crate::host::names_server;
-use crate::protocol::{Caption, ClientMessage, ServerMessage, StageSize};
+use crate::pages::{Pages, Seat, lock};
+use crate::protocol::{Caption, ClientMessage, PersonInput, ServerMessage, StageSize};
+use crate::view::View;
 
-const LINE_CAPACITY: usize = 64;
+/// How many of the person's lines and pointings may wait for the runtime to read them.
+const INPUT_CAPACITY: usize = 64;
 
-/// A page sends typed lines and the size of its stage, and nothing larger than a line.
+/// A page sends typed lines, what is drawn on its surfaces and little else. A report of a surface
+/// at its limits comes to less than half of this.
 const MAX_CLIENT_MESSAGE_BYTES: usize = 64 * 1024;
 
 /// How many sockets may wait for the server to give them a task. A handshake that finds no room
@@ -87,6 +92,11 @@ const ASSETS: &[(&str, &str, &str)] = &[
         JAVASCRIPT,
         include_str!("../page/connection.js"),
     ),
+    (
+        "/pointer.js",
+        JAVASCRIPT,
+        include_str!("../page/pointer.js"),
+    ),
     ("/stage.js", JAVASCRIPT, include_str!("../page/stage.js")),
     (
         "/surface.js",
@@ -107,7 +117,8 @@ const ASSETS: &[(&str, &str, &str)] = &[
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ShellConfig {
-    /// Whether pages show a single-line input whose lines arrive on [`Shell::lines`].
+    /// Whether pages show a single-line input and take a click for pointing, both of which
+    /// arrive on [`Shell::input`].
     pub text_mode: bool,
 }
 
@@ -118,16 +129,17 @@ pub struct ShellConfig {
 #[derive(Debug)]
 pub struct Shell {
     pub handle: ShellHandle,
-    /// Lines typed into any connected page, in the order they arrived. `None` when text mode is
+    /// What the person types and points at on any connected page, in the order it arrived, so
+    /// that a pointing always comes ahead of the line typed after it. `None` when text mode is
     /// off. The stream ends once the server has stopped.
     ///
-    /// A page whose lines are not being read is kept waiting with its next one, and is sent the
+    /// A page whose input is not being read is kept waiting with its next one, and is sent the
     /// scene all the while.
     ///
-    /// Dropping or closing the receiver ends text mode: every page takes its input away, and a
-    /// page that connects later is not offered one. An input that is on a page always has
-    /// someone to read its lines.
-    pub lines: Option<mpsc::Receiver<String>>,
+    /// Dropping or closing the receiver ends text mode: every page takes its text line away and
+    /// takes no more clicks, and a page that connects later is not offered either. What a page
+    /// offers always has someone to read it.
+    pub input: Option<mpsc::Receiver<PersonInput>>,
     local_addr: SocketAddr,
     stopping: watch::Sender<bool>,
     server: JoinHandle<()>,
@@ -145,8 +157,8 @@ impl Shell {
         let local_addr = listener.local_addr().map_err(bind_error)?;
 
         let feed = Arc::new(Feed::new());
-        let (lines_tx, lines_rx) = if config.text_mode {
-            let (tx, rx) = mpsc::channel(LINE_CAPACITY);
+        let (input_tx, input_rx) = if config.text_mode {
+            let (tx, rx) = mpsc::channel(INPUT_CAPACITY);
             (Some(tx), Some(rx))
         } else {
             (None, None)
@@ -154,11 +166,11 @@ impl Shell {
         let (stopping, stopped) = watch::channel(false);
         let (sockets_tx, sockets_rx) = mpsc::channel(SOCKET_BACKLOG);
 
-        let stages = Arc::new(Mutex::new(Stages::default()));
+        let pages = Arc::new(Mutex::new(Pages::new(feed.epoch())));
         let page = Page {
             feed: Arc::clone(&feed),
-            lines: lines_tx,
-            stages: Arc::clone(&stages),
+            input: input_tx,
+            pages: Arc::clone(&pages),
             stopped,
         };
         let server = tokio::spawn(serve(
@@ -169,8 +181,8 @@ impl Shell {
         ));
 
         Ok(Self {
-            handle: ShellHandle { feed, stages },
-            lines: lines_rx,
+            handle: ShellHandle { feed, pages },
+            input: input_rx,
             local_addr,
             stopping,
             server,
@@ -206,7 +218,7 @@ impl Drop for Shell {
 #[derive(Clone)]
 pub struct ShellHandle {
     feed: Arc<Feed>,
-    stages: Arc<Mutex<Stages>>,
+    pages: Arc<Mutex<Pages>>,
 }
 
 impl std::fmt::Debug for ShellHandle {
@@ -225,14 +237,20 @@ impl ShellHandle {
     /// If `scene` is not exactly one revision past the last scene the shell saw, the ops cannot
     /// take pages there, and every page is sent the whole scene instead, as a new epoch.
     pub fn applied(&self, ops: &[Op], scene: &Scene) {
-        self.feed.applied(ops, scene);
+        // Held while pages are told, so that nothing one of them says of the new scene is
+        // held against the old.
+        let mut pages = lock(&self.pages);
+        let epoch = self.feed.applied(ops, scene);
+        pages.follow(epoch, ops, scene);
     }
 
     /// Replaces the scene on every page, for a scene that did not come about through
     /// [`ShellHandle::applied`], such as one restored at startup. It starts a new epoch, so a
     /// page takes it whatever revision it was at.
     pub fn set_scene(&self, scene: &Scene) {
-        self.feed.set_scene(scene);
+        let mut pages = lock(&self.pages);
+        let epoch = self.feed.set_scene(scene);
+        pages.follow(epoch, &[], scene);
     }
 
     /// Shows a line of subtitles on every connected page.
@@ -250,78 +268,45 @@ impl ShellHandle {
     /// How large the stage is that surfaces are placed in. `None` until a page has said.
     ///
     /// With several pages connected this is the size of whichever reported last, on connecting
-    /// or on being resized. A page that leaves takes its report with it, and the latest of the
-    /// others' counts again. Once no page that reported is connected, the size stays what it
-    /// last was, since the screen that page was on is most likely still the screen.
+    /// or on being resized, or was last pointed at. A page that leaves takes its report with it,
+    /// and the latest of the others' counts again. Once no page that reported is connected, the
+    /// size stays what it last was, since the screen that page was on is most likely still the
+    /// screen.
     pub fn stage_size(&self) -> Option<StageSize> {
-        lock(&self.stages).believed
-    }
-}
-
-/// What pages have said of how large their stages are.
-#[derive(Debug, Default)]
-struct Stages {
-    /// The stage of every connected page that has reported one, the latest report last.
-    reported: Vec<(u64, StageSize)>,
-    /// The latest report among the pages that are connected, and what that last was once
-    /// none of them is.
-    believed: Option<StageSize>,
-    /// How many pages have connected so far, which numbers the next one.
-    pages: u64,
-}
-
-fn lock(stages: &Mutex<Stages>) -> MutexGuard<'_, Stages> {
-    stages.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// One connected page among those whose stages are known. Its report is forgotten when it
-/// is dropped, which is when the page's connection ends, however it ends.
-struct Seat {
-    stages: Arc<Mutex<Stages>>,
-    page: u64,
-}
-
-impl Seat {
-    fn take(stages: &Arc<Mutex<Stages>>) -> Self {
-        let mut known = lock(stages);
-        known.pages += 1;
-        Self {
-            stages: Arc::clone(stages),
-            page: known.pages,
-        }
+        lock(&self.pages).stage_size()
     }
 
-    /// Takes in the size this page says its stage has, which is the latest report from now on.
-    fn report(&self, size: StageSize) {
-        let mut stages = lock(&self.stages);
-        stages.reported.retain(|(page, _)| *page != self.page);
-        stages.reported.push((self.page, size));
-        stages.believed = Some(size);
+    /// What is drawn on the stage now, as far as a page has said, and what a place on it stands
+    /// for.
+    ///
+    /// With several pages connected this is the word of the page whose size
+    /// [`stage_size`](Self::stage_size) gives, and it stays like that once the last page has
+    /// gone. A surface has no elements in it from when its document is replaced until the page
+    /// has said what the new one draws. One that is moved takes its elements with it.
+    pub fn view(&self) -> View {
+        lock(&self.pages).view()
     }
-}
 
-impl Drop for Seat {
-    fn drop(&mut self) {
-        let mut stages = lock(&self.stages);
-        stages.reported.retain(|(page, _)| *page != self.page);
-        if let Some((_, latest)) = stages.reported.last() {
-            stages.believed = Some(*latest);
-        }
+    /// Points out a part of a surface to the person on every connected page, on the model's
+    /// behalf: `bounds` in shares of the stage, such as those of an
+    /// [`Element`](crate::Element). It fades by itself.
+    pub fn highlight(&self, surface: SurfaceId, bounds: Region) {
+        self.feed.highlight(Speaker::Model, surface, bounds);
     }
 }
 
 #[derive(Clone)]
 struct Page {
     feed: Arc<Feed>,
-    lines: Option<mpsc::Sender<String>>,
-    stages: Arc<Mutex<Stages>>,
+    input: Option<mpsc::Sender<PersonInput>>,
+    pages: Arc<Mutex<Pages>>,
     stopped: watch::Receiver<bool>,
 }
 
 impl Page {
-    /// Whether a line typed now would have someone to read it.
-    fn takes_lines(&self) -> bool {
-        self.lines.as_ref().is_some_and(|lines| !lines.is_closed())
+    /// Whether what the person does on the page now would have someone to read it.
+    fn takes_input(&self) -> bool {
+        self.input.as_ref().is_some_and(|input| !input.is_closed())
     }
 }
 
@@ -337,11 +322,11 @@ async fn serve(
     let mut connections = JoinSet::new();
     let stop = until_stopped(page.stopped.clone());
     tokio::pin!(stop);
-    let mut text_mode = page.lines.is_some();
+    let mut text_mode = page.input.is_some();
     loop {
         tokio::select! {
             () = &mut stop => break,
-            () = until_no_one_reads(&page.lines), if text_mode => {
+            () = until_no_one_reads(&page.input), if text_mode => {
                 text_mode = false;
                 page.feed.text_mode_ended();
             }
@@ -534,7 +519,7 @@ struct Outbox {
 }
 
 async fn connection(mut socket: WebSocket, page: Page) {
-    let seat = Seat::take(&page.stages);
+    let seat = Seat::take(&page.pages);
     let mut outbox = Outbox::default();
     let stopped = tokio::select! {
         () = mirror(&mut socket, &page, &seat, &mut outbox) => false,
@@ -590,7 +575,7 @@ async fn send_all(
 /// Keeps one page on the current scene until it leaves or breaks the protocol.
 async fn mirror(socket: &mut WebSocket, page: &Page, seat: &Seat, outbox: &mut Outbox) {
     let hello = encode(&ServerMessage::Hello {
-        text_mode: page.takes_lines(),
+        text_mode: page.takes_input(),
         max_message_bytes: MAX_CLIENT_MESSAGE_BYTES,
         max_stage_side: MAX_STAGE_SIDE,
     });
@@ -598,10 +583,10 @@ async fn mirror(socket: &mut WebSocket, page: &Page, seat: &Seat, outbox: &mut O
         return;
     }
 
-    // A typed line the runtime has no room for yet. While one waits, nothing more is read from
-    // the page, which holds its typing back but never its scene. The price is that a page
-    // which leaves in that time is only noticed once there is something to send it.
-    let mut waiting: Option<String> = None;
+    // A line or a pointing the runtime has no room for yet. While one waits, nothing more is
+    // read from the page, which holds its typing back but never its scene. The price is that a
+    // page which leaves in that time is only noticed once there is something to send it.
+    let mut waiting: Option<PersonInput> = None;
 
     loop {
         let Subscription { catch_up, live } = page.feed.subscribe();
@@ -624,10 +609,10 @@ async fn mirror(socket: &mut WebSocket, page: &Page, seat: &Seat, outbox: &mut O
                     Err(RecvError::Lagged(_)) => break,
                     Err(RecvError::Closed) => return,
                 },
-                room = room_for_a_line(&page.lines), if waiting.is_some() => {
+                room = room_for_input(&page.input), if waiting.is_some() => {
                     // No room to be had means the runtime has stopped listening.
-                    if let (Some(room), Some(line)) = (room, waiting.take()) {
-                        room.send(line);
+                    if let (Some(room), Some(input)) = (room, waiting.take()) {
+                        room.send(input);
                     }
                 }
                 message = socket.recv(), if waiting.is_none() => match message {
@@ -650,25 +635,27 @@ async fn mirror(socket: &mut WebSocket, page: &Page, seat: &Seat, outbox: &mut O
     }
 }
 
-/// Takes in one message from a page. Gives back a typed line that the runtime has no room for
-/// yet, and the reason when the message is one to end the connection over.
-fn receive(page: &Page, seat: &Seat, text: &str) -> Result<Option<String>, String> {
+/// Takes in one message from a page. Gives back what the runtime has no room for yet, and the
+/// reason when the message is one to end the connection over.
+fn receive(page: &Page, seat: &Seat, text: &str) -> Result<Option<PersonInput>, String> {
     let Ok(message) = serde_json::from_str::<ClientMessage>(text) else {
         return Err("not a message the shell knows".to_owned());
     };
     match message {
-        ClientMessage::Text { line } => {
-            let Some(lines) = &page.lines else {
-                return Err("text mode is off".to_owned());
-            };
-            match lines.try_send(line) {
-                Ok(()) => Ok(None),
-                Err(TrySendError::Full(line)) => Ok(Some(line)),
-                // The runtime dropped its receiver, which ends text mode. This line was sent
-                // before its page could know. The page stays connected so that it keeps
-                // mirroring the scene.
-                Err(TrySendError::Closed(_)) => Ok(None),
+        ClientMessage::Text { line } => hand_over(page, || PersonInput::Line(line)),
+        ClientMessage::Point(point) => {
+            if !point.is_on_stage() {
+                return Err("a point is a share of the stage, between 0 and 1 each way".to_owned());
             }
+            hand_over(page, || {
+                let pointing = seat.point(point);
+                if let Some(found) = pointing.found.first().filter(|found| found.hit) {
+                    let surface = found.surface.clone();
+                    page.feed
+                        .highlight(Speaker::User, surface, found.element.bounds);
+                }
+                PersonInput::Pointing(pointing)
+            })
         }
         ClientMessage::Stage(size) => {
             if size.width == 0 || size.height == 0 {
@@ -679,15 +666,43 @@ fn receive(page: &Page, seat: &Seat, text: &str) -> Result<Option<String>, Strin
                     "a stage is at most {MAX_STAGE_SIDE} pixels each way"
                 ));
             }
-            seat.report(size);
+            seat.report_stage(size);
+            Ok(None)
+        }
+        ClientMessage::Elements {
+            epoch,
+            revision,
+            surface,
+            elements,
+        } => {
+            seat.report_elements(&epoch, revision, surface, elements);
             Ok(None)
         }
     }
 }
 
-/// Waits until the runtime can take one more typed line. `None` when it never will.
-async fn room_for_a_line(lines: &Option<mpsc::Sender<String>>) -> Option<mpsc::Permit<'_, String>> {
-    lines.as_ref()?.reserve().await.ok()
+/// Passes on what the person did, or gives it back when the runtime has no room for it yet.
+fn hand_over(
+    page: &Page,
+    input: impl FnOnce() -> PersonInput,
+) -> Result<Option<PersonInput>, String> {
+    let Some(runtime) = &page.input else {
+        return Err("text mode is off".to_owned());
+    };
+    match runtime.try_send(input()) {
+        Ok(()) => Ok(None),
+        Err(TrySendError::Full(input)) => Ok(Some(input)),
+        // The runtime dropped its receiver, which ends text mode. This was sent before its page
+        // could know. The page stays connected so that it keeps mirroring the scene.
+        Err(TrySendError::Closed(_)) => Ok(None),
+    }
+}
+
+/// Waits until the runtime can take one more line or pointing. `None` when it never will.
+async fn room_for_input(
+    input: &Option<mpsc::Sender<PersonInput>>,
+) -> Option<mpsc::Permit<'_, PersonInput>> {
+    input.as_ref()?.reserve().await.ok()
 }
 
 async fn close(socket: &mut WebSocket, code: u16, reason: &str) {
@@ -700,11 +715,11 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &str) {
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.send(Message::Close(Some(frame)))).await;
 }
 
-/// Waits until the receiver of typed lines is dropped or closed. Never returns when text mode
-/// was off from the start.
-async fn until_no_one_reads(lines: &Option<mpsc::Sender<String>>) {
-    match lines {
-        Some(lines) => lines.closed().await,
+/// Waits until the receiver of what the person does is dropped or closed. Never returns when
+/// text mode was off from the start.
+async fn until_no_one_reads(input: &Option<mpsc::Sender<PersonInput>>) {
+    match input {
+        Some(input) => input.closed().await,
         None => std::future::pending().await,
     }
 }

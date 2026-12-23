@@ -1,5 +1,6 @@
 import { Captions, Standing } from "./captions.js";
 import { Connection } from "./connection.js";
+import { Pointer } from "./pointer.js";
 import { Stage } from "./stage.js";
 import { TextLine } from "./text-line.js";
 
@@ -18,9 +19,21 @@ const captions = new Captions(element("captions"));
 const standing = new Standing(element("standing"));
 const textLine = new TextLine(element("overlay"), (line) => connection.send({ type: "text", line }));
 const stageArea = element("stage");
-const stage = new Stage(stageArea, () => {
-  if (textLine.focus()) return;
-  if (document.activeElement instanceof HTMLIFrameElement) document.activeElement.blur();
+const stage = new Stage(
+  stageArea,
+  () => {
+    if (textLine.focus()) return;
+    if (document.activeElement instanceof HTMLIFrameElement) document.activeElement.blur();
+  },
+  (report) => connection.send({ type: "elements", ...report }) === "sent",
+);
+const pointer = new Pointer(stageArea, {
+  aim: (target) => stage.refresh(target),
+  point(place) {
+    connection.send({ type: "point", ...place });
+    // A surface that was given the keyboard keeps it, and the text line has it otherwise.
+    if (!(document.activeElement instanceof HTMLIFrameElement)) textLine.focus();
+  },
 });
 
 /** The size of the stage as the server was last told it on this connection. */
@@ -65,12 +78,14 @@ const connection = new Connection(
         // one stands, and this one has not been told the stage.
         standing.show(null);
         textLine.toggle(message.text_mode);
+        pointer.enabled = message.text_mode;
         maxStageSide = message.max_stage_side;
         reported = "";
         reportStage();
         break;
       case "text_mode_ended":
         textLine.toggle(false);
+        pointer.enabled = false;
         reportStage();
         break;
       case "standing":
@@ -79,6 +94,8 @@ const connection = new Connection(
       case "scene":
         try {
           stage.reset(message.epoch, message.scene);
+          // Whatever this scene is sent for, the server may not know what is drawn in it.
+          stage.reportAgain();
           // Only a scene that is on screen counts, so that one which fails every time is asked
           // for at longer and longer intervals.
           connection.settled();
@@ -95,6 +112,9 @@ const connection = new Connection(
         break;
       case "caption":
         captions.show(message);
+        break;
+      case "highlight":
+        stage.highlight(message.surface, message.by, message.bounds);
         break;
     }
     state.revision = String(stage.revision);

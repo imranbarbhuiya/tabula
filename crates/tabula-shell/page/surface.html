@@ -7,44 +7,647 @@
   delete window.RTCPeerConnection;
   delete window.webkitRTCPeerConnection;
 
-  // The shell hands over one port and then writes the surface's document through it: a string
-  // is the next piece of html, and null, which the shell sends once the scene says the document
-  // is complete, closes it. Opening the document drops this listener, so nothing but the port
-  // can write here afterwards.
-  //
-  // The document's scripts share this realm and can get at the port, for one by replacing
-  // MessagePort.prototype.postMessage before it is next called. So the shell takes what arrives
-  // on the port as the document's own word, which decides no more than when the document is
-  // shown and whether it is loaded again.
-  addEventListener("message", (event) => {
-    const [port] = event.ports;
-    if (event.source !== parent || !port) return;
+  // In a block, so that none of these names is taken from the document's own scripts.
+  {
+    /** The most elements a report holds, and the most characters of a label. */
+    const MOST = 64;
+    const LONGEST_LABEL = 80;
 
-    document.open();
-    document.write(
-      "<!doctype html><style>:where(:root){color-scheme:dark;font-family:system-ui,sans-serif}</style>",
-    );
-    // A navigation that replaces the document says so here, and its completion does not. A
-    // document that opens itself again drops this listener with all the others, and changes
-    // the document's children in doing so, which is the cue to listen again.
-    const leaving = () => port.postMessage("unloading");
-    addEventListener("pagehide", leaving);
-    new MutationObserver(() => addEventListener("pagehide", leaving)).observe(document, {
-      childList: true,
+    /** The most of a document that is looked through for elements. */
+    const MOST_NODES = 3000;
+
+    /** The least time between a change and the look that follows, and the most it grows to. */
+    const SOON_MS = 200;
+    const SLOW_MS = 5000;
+
+    const KINDS = new Map([
+      ...["h1", "h2", "h3", "h4", "h5", "h6"].map((name) => [name, "heading"]),
+      ...["li", "dt", "dd"].map((name) => [name, "list_item"]),
+      ["tr", "table_row"],
+      ["td", "table_cell"],
+      ["th", "table_cell"],
+    ]);
+    const ROLES = new Map([
+      ["heading", "heading"],
+      ["listitem", "list_item"],
+      ["row", "table_row"],
+      ["cell", "table_cell"],
+      ["columnheader", "table_cell"],
+      ["img", "drawing"],
+    ]);
+    const PICTURES = new Map([
+      ["img", "image"],
+      ["video", "image"],
+      ["canvas", "drawing"],
+      ["svg", "drawing"],
+    ]);
+    const UNSEEN = new Set(["script", "style", "template", "noscript", "head", "iframe", "object", "embed"]);
+    const SHAPES = "rect, circle, ellipse, path, polygon, polyline, line, text";
+    const SHAPE_NAMES = new Map([
+      ["rect", "rectangle"],
+      ["circle", "circle"],
+      ["ellipse", "oval"],
+      ["line", "line"],
+      ["polyline", "line"],
+    ]);
+
+    /** What goes first when there is more than a report holds, from what is kept longest. */
+    const WORTH = ["heading", "list_item", "table_row", "card", "image", "drawing", "text", "shape", "table_cell"];
+
+    /** A drawing with more shapes than this is an illustration, and is meant as a whole. */
+    const MOST_SHAPES = 24;
+
+    const isText = (thing) => thing.kind === "text" || thing.kind === "heading";
+    const isPicture = (thing) => ["image", "drawing", "shape"].includes(thing.kind);
+    const area = (box) => (box ? Math.max(0, box.right - box.left) * Math.max(0, box.bottom - box.top) : 0);
+    const cut = (a, b) => ({
+      left: Math.max(a.left, b.left),
+      top: Math.max(a.top, b.top),
+      right: Math.min(a.right, b.right),
+      bottom: Math.min(a.bottom, b.bottom),
     });
-
-    // Whitespace between tags makes a text node, which is not yet anything to show.
-    const hasContent = (body) => Boolean(body?.firstElementChild || body?.textContent.trim());
-    let reported = false;
-    port.onmessage = ({ data }) => {
-      if (data === null) document.close();
-      else document.write(data);
-      // Until the body has something in it there is nothing to show in place of the document
-      // this one replaces, unless this one is complete and is simply empty.
-      if (!reported && (data === null || hasContent(document.body))) {
-        reported = true;
-        requestAnimationFrame(() => port.postMessage("painted"));
-      }
+    const join = (a, b) => {
+      if (area(a) === 0) return b;
+      if (area(b) === 0) return a;
+      return {
+        left: Math.min(a.left, b.left),
+        top: Math.min(a.top, b.top),
+        right: Math.max(a.right, b.right),
+        bottom: Math.max(a.bottom, b.bottom),
+      };
     };
-  });
+
+    // --- colours -------------------------------------------------------------------------------
+
+    /** @type {Map<string, number[]>} */
+    const parsed = new Map();
+    /** @type {CanvasRenderingContext2D | undefined} */
+    let pixel;
+    /** A css colour as red, green, blue out of 255 and an opacity out of 1. */
+    const rgba = (css) => {
+      let known = parsed.get(css);
+      if (known) return known;
+      const plain = /^rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?\)$/.exec(css);
+      if (plain) {
+        known = [Number(plain[1]), Number(plain[2]), Number(plain[3]), plain[4] === undefined ? 1 : Number(plain[4])];
+      } else {
+        // Whatever else the engine can draw is read back from a pixel of it.
+        pixel ??= document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+        pixel.clearRect(0, 0, 1, 1);
+        pixel.fillStyle = "transparent";
+        pixel.fillStyle = css;
+        pixel.fillRect(0, 0, 1, 1);
+        const [red, green, blue, opacity] = pixel.getImageData(0, 0, 1, 1).data;
+        known = [red, green, blue, opacity / 255];
+      }
+      // A document that fades through colours would otherwise fill this without end.
+      if (parsed.size > 500) parsed.clear();
+      parsed.set(css, known);
+      return known;
+    };
+
+    const over = ([red, green, blue, opacity], under) => [
+      red * opacity + under[0] * (1 - opacity),
+      green * opacity + under[1] * (1 - opacity),
+      blue * opacity + under[2] * (1 - opacity),
+      1,
+    ];
+    const spread = ([red, green, blue]) => Math.max(red, green, blue) - Math.min(red, green, blue);
+
+    /** The plain word for a colour. */
+    const named = (color) => {
+      const [red, green, blue] = color;
+      const most = Math.max(red, green, blue);
+      const least = Math.min(red, green, blue);
+      const range = most - least;
+      const light = (most + least) / 2;
+      if (range < 26 || range < most * 0.25) {
+        if (light < 60) return "black";
+        return light > 205 ? "white" : "grey";
+      }
+      let hue;
+      if (most === red) hue = ((green - blue) / range) * 60;
+      else if (most === green) hue = 120 + ((blue - red) / range) * 60;
+      else hue = 240 + ((red - green) / range) * 60;
+      hue = (hue + 360) % 360;
+      if (hue < 15 || hue >= 345) return light > 185 ? "pink" : "red";
+      if (hue < 45) return most < 170 && light < 100 ? "brown" : "orange";
+      if (hue < 68) return "yellow";
+      if (hue < 162) return "green";
+      if (hue < 192) return "teal";
+      if (hue < 252) return "blue";
+      if (hue < 295) return "purple";
+      return "pink";
+    };
+
+    /** A colour that takes up some room, if it is one a person would tell a thing by. */
+    const vivid = (color, room) => (color[3] > 0.3 && spread(color) >= 60 ? { color, room } : null);
+    const vividest = (...found) =>
+      found.reduce((best, next) => (next && (!best || next.room > best.room) ? next : best), null);
+
+    /** The first colour of a gradient, or null for a background without one. */
+    const gradient = (image) => {
+      const stop = /(?:rgba?|oklch|oklab|lab|lch|color|hsla?)\([^()]*\)/.exec(image);
+      return image.includes("gradient(") && stop ? rgba(stop[0]) : null;
+    };
+
+    // --- what is drawn ---------------------------------------------------------------------------
+
+    /**
+     * What a person could mean when they point at the document as it is drawn now, in its order.
+     *
+     * @returns {{element: Element, kind: string, label: string, color: string | null, box: object}[]}
+     */
+    const look = () => {
+      const view = { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
+      const least = Math.min(innerWidth, innerHeight);
+      let nodes = 0;
+
+      const label = (pieces, otherwise) =>
+        pieces
+          .map((piece) => piece.replace(/\s+/g, " ").trim())
+          .filter(Boolean)
+          .join(" · ") || otherwise;
+      const described = (element) =>
+        element.getAttribute("aria-label") || element.getAttribute("alt") || element.getAttribute("title") || "";
+
+      /** The shapes and the words of a drawing that is large enough to point into. */
+      const shapes = (svg, clip) => {
+        const found = [];
+        for (const element of svg.querySelectorAll(SHAPES)) {
+          if (++nodes > MOST_NODES) return [];
+          if (element.closest("defs, clipPath, mask, symbol, pattern, marker")) continue;
+          const style = getComputedStyle(element);
+          if (style.visibility !== "visible" || Number(style.opacity) < 0.15) continue;
+          const own = cut(element.getBoundingClientRect(), clip);
+          const text = element.localName === "text";
+          const size = Math.max(own.right - own.left, own.bottom - own.top);
+          if (area(own) === 0 || size < least * 0.02) continue;
+          const filled = [style.fill, style.stroke].filter((paint) => paint !== "none" && !paint.startsWith("url("));
+          const paint = filled.map(rgba).find((color) => color[3] * Number(style.fillOpacity) > 0.1);
+          if (!paint && !style.fill.startsWith("url(")) continue;
+          const words = text
+            ? element.textContent
+            : element.querySelector(":scope > title")?.textContent || described(element);
+          found.push({
+            element,
+            kind: text ? "text" : "shape",
+            label: label([words], text ? "" : (SHAPE_NAMES.get(element.localName) ?? "shape")),
+            named: Boolean(words.trim()),
+            color: paint && (!text || spread(paint) >= 60) ? named(paint) : null,
+            accent: paint ? vivid(paint, area(own)) : null,
+            box: own,
+          });
+        }
+        // A shape behind all the others is what the drawing is drawn on.
+        const whole = area(found.map((part) => part.box).reduce(join, null));
+        return found.filter((part) => part.kind === "text" || found.length === 1 || area(part.box) < whole * 0.9);
+      };
+
+      /** Gives the words of a drawing to the shapes they are written on. */
+      const lettered = (parts) => {
+        const drawn = parts.filter((part) => part.kind === "shape");
+        const loose = [];
+        for (const text of parts.filter((part) => part.kind === "text" && part.label)) {
+          const under = drawn
+            .filter((shape) => area(cut(shape.box, text.box)) > area(text.box) * 0.9)
+            .sort((a, b) => area(a.box) - area(b.box))[0];
+          if (!under) loose.push(text);
+          else {
+            under.label = under.named ? `${under.label} · ${text.label}` : text.label;
+            under.named = true;
+          }
+        }
+        return parts.filter((part) => part.kind === "shape" || loose.includes(part));
+      };
+
+      const picture = (element, kind, clip) => {
+        const own = cut(element.getBoundingClientRect(), clip);
+        if (area(own) === 0) return null;
+        const thing = { element, kind, label: "", color: null, accent: null, box: own };
+        let parts = [];
+        if (element.localName === "svg") {
+          parts = shapes(element, clip);
+          const words = parts.filter((part) => part.kind === "text").map((part) => part.label);
+          thing.label = element.querySelector(":scope > title")?.textContent || described(element) || label(words, "");
+          thing.accent = vividest(...parts.map((part) => part.accent));
+          if (thing.accent) thing.color = named(thing.accent.color);
+          const large = Math.max((own.right - own.left) / innerWidth, (own.bottom - own.top) / innerHeight) > 0.25;
+          parts = large ? lettered(parts) : [];
+          if (parts.length > MOST_SHAPES) parts = parts.filter((part) => part.kind === "text").slice(0, MOST_SHAPES);
+        } else {
+          thing.label = described(element);
+        }
+        thing.label = label([thing.label], kind);
+        return { thing, parts };
+      };
+
+      const nothing = { things: [], pieces: [], ink: null, accent: null, inline: false };
+
+      /**
+       * Looks through one element. `things` are what it comes to, `pieces` the text it reads
+       * and `ink` where that is.
+       */
+      const walk = (element, clip, opacity, backdrop) => {
+        const name = element.localName;
+        if (UNSEEN.has(name) || ++nodes > MOST_NODES) return nothing;
+        const style = getComputedStyle(element);
+        if (style.display === "none" || style.contentVisibility === "hidden") return nothing;
+        const solid = opacity * Number(style.opacity);
+        if (solid < 0.15) return nothing;
+        const visible = style.visibility === "visible";
+        const inline = style.display.startsWith("inline") || style.display === "contents";
+        const role = ROLES.get(element.getAttribute("role") ?? "");
+
+        const pictured = PICTURES.get(name) ?? (role === "drawing" ? role : undefined);
+        if (pictured) {
+          const found = visible ? picture(element, pictured, clip) : null;
+          if (!found) return nothing;
+          const { thing, parts } = found;
+          return { things: [thing, ...parts], pieces: [], ink: null, accent: thing.accent, inline: false };
+        }
+
+        const own = element.getBoundingClientRect();
+        const boxed = style.display !== "contents";
+        const outer = style.position === "fixed" ? view : clip;
+        const box = cut(own, outer);
+        const clips = boxed && (style.overflowX !== "visible" || style.overflowY !== "visible");
+        if (clips && area(box) === 0) return nothing;
+
+        // --- how the element itself is drawn
+        const plain = rgba(style.backgroundColor);
+        const painted = gradient(style.backgroundImage);
+        const lettersOnly = style.backgroundClip === "text" || style.webkitBackgroundClip === "text";
+        const ground = lettersOnly ? backdrop : painted ? over(painted, backdrop) : over(plain, backdrop);
+        const contrast = Math.max(...[0, 1, 2].map((channel) => Math.abs(ground[channel] - backdrop[channel])));
+        const sides = ["Top", "Right", "Bottom", "Left"].map((side) => {
+          const width = Number.parseFloat(style[`border${side}Width`]);
+          const color = rgba(style[`border${side}Color`]);
+          const shown = width > 0 && style[`border${side}Style`] !== "none" && color[3] > 0.04;
+          return shown ? { width, color, length: side === "Top" || side === "Bottom" ? own.width : own.height } : null;
+        });
+        const drawn = sides.filter(Boolean);
+        const setApart =
+          boxed &&
+          style.display !== "inline" &&
+          !["html", "body"].includes(name) &&
+          visible &&
+          (contrast >= 6 ||
+            (painted !== null && !lettersOnly) ||
+            style.backgroundImage.startsWith("url(") ||
+            style.boxShadow !== "none" ||
+            drawn.length >= 3 ||
+            drawn.some((side) => side.width >= 3));
+
+        // --- what is in it
+        const inner = clips ? box : outer;
+        const things = [];
+        const pieces = [];
+        const run = [];
+        let runInk = null;
+        let textInk = null;
+        let accent = null;
+        // Text and what is in line with it is one piece until something else comes between.
+        let open = false;
+        const say = (words, where) => {
+          if (open) pieces[pieces.length - 1] += words;
+          else pieces.push(words);
+          open = true;
+          run.push(words);
+          runInk = join(runInk, where);
+          textInk = join(textInk, where);
+        };
+        const content = element.shadowRoot ?? element;
+        for (const child of content.childNodes) {
+          if (child.nodeType === Node.TEXT_NODE) {
+            if (!visible) continue;
+            if (child.data.trim() === "") {
+              if (open) say(" ", null);
+              continue;
+            }
+            const range = document.createRange();
+            range.selectNodeContents(child);
+            const where = cut(range.getBoundingClientRect(), inner);
+            if (area(where) === 0) continue;
+            say(child.data, where);
+            const letters = lettersOnly && painted ? painted : rgba(style.color);
+            const size = Number.parseFloat(style.fontSize);
+            accent = vividest(accent, vivid(letters, child.data.trim().length * size * size * 0.3));
+          } else if (child.nodeType === Node.ELEMENT_NODE) {
+            const found = walk(child, inner, solid, ground);
+            accent = vividest(accent, found.accent);
+            if (found.inline && found.things.length === 0) {
+              if (child.localName === "br") say(" ", null);
+              else if (found.pieces.length > 0) say(found.pieces.join(" "), found.ink);
+              continue;
+            }
+            things.push(...found.things);
+            if (found.pieces.length === 0) continue;
+            pieces.push(...found.pieces);
+            textInk = join(textInk, found.ink);
+            open = false;
+          }
+        }
+
+        const border = drawn.map((side) => vivid(side.color, side.width * side.length));
+        const filled = setApart && !lettersOnly ? vivid([...ground.slice(0, 3), 1], area(box)) : null;
+        accent = filled ?? vividest(accent, ...border);
+        const result = (found) => ({ things: found, pieces, ink: textInk, accent, inline });
+
+        // --- what it comes to
+        const kind = KINDS.get(name) ?? (role !== "drawing" ? role : undefined);
+        const fills = area(box) > area(view) * 0.8;
+        // A dark block on a dark page goes by its hue if it has one, and by nothing otherwise.
+        const tone = setApart ? named(ground) : "grey";
+        const telling = contrast >= 60 || !["black", "grey", "white"].includes(tone);
+        const hue = accent && named(accent.color);
+        const color = hue ?? (setApart && telling ? tone : null);
+        const thing = (what, where) => ({
+          element,
+          kind: what,
+          label: label(pieces, label([described(element)], what === "card" ? "block" : what.replace("_", " "))),
+          color,
+          box: cut(where, outer),
+        });
+        const words = run.join("").trim();
+
+        if (kind === "heading") {
+          if (area(textInk) === 0) return result(things);
+          return result([thing("heading", setApart ? box : textInk)]);
+        }
+        const thin = Math.min(box.right - box.left, box.bottom - box.top) < least * 0.025;
+        const card = setApart && !fills && !thin;
+        const empty = pieces.length === 0 && things.length === 0;
+        const ignored = element.getAttribute("aria-hidden") === "true" || style.filter.includes("blur(");
+        const decoration = empty && ignored;
+        const group = kind ?? (card && !decoration ? "card" : undefined);
+        if (group && !(empty && group !== "card")) {
+          // A small group of texts is one thing, and so is a picture no larger than an icon
+          // beside them. More than that is a group and what it holds.
+          const whole = Math.max(area(box), 1);
+          const held = things.filter((held) => !isText(held));
+          const large = held.filter((held) => !isPicture(held) || area(held.box) > whole * 0.2);
+          const texts = things.length - held.length + (words && things.length > 0 ? 1 : 0);
+          const single = things.length === 1 ? things[0] : null;
+          if (group === "card" && single?.kind === "heading" && !words) {
+            return result([{ ...single, color: color ?? single.color }]);
+          }
+          const contents = held.map((held) => held.box).reduce(join, textInk);
+          let where = box;
+          if (!boxed) where = contents;
+          else if (group === "list_item" && !setApart) where = marked(style, own, contents);
+          const self = thing(group, where);
+          if (area(self.box) === 0) return result(things);
+          if (group === "table_row") {
+            const cells = things.filter((held) => held.kind === "table_cell");
+            return result(cells.length === 1 && things.length === 1 ? [self] : [self, ...things]);
+          }
+          if (large.length === 0 && texts <= 3) return result([self]);
+          // Two boxes around the same thing are one.
+          const same = large.length === 1 && large[0];
+          if (same && single && same.kind === "card" && same.label === self.label) {
+            return result([{ ...self, color: self.color ?? same.color }]);
+          }
+          if (same && !words && area(same.box) > whole * 0.8 && texts === 0) {
+            if (group === "card" || same.kind === "image" || same.kind === "drawing") {
+              return result(things.map((held) => (held === same ? { ...held, color: held.color ?? color } : held)));
+            }
+            const rest = things.filter((held) => held !== same);
+            return result([{ ...self, color: self.color ?? same.color }, ...rest]);
+          }
+          return result([self, ...things]);
+        }
+        if (inline && things.length === 0) return result(things);
+        if (words && area(runInk) > 0) {
+          // An icon in a line of text is part of the line.
+          const rest = things.filter((held) => !isPicture(held) || area(held.box) > area(runInk) * 0.5);
+          const text = { ...thing("text", runInk), color: hue, label: label([run.join("")], "text") };
+          return result([text, ...rest]);
+        }
+        return result(things);
+      };
+
+      /** Where a list item is drawn: what it holds, and the marker that stands before it. */
+      const marked = (style, own, held) => {
+        if (area(held) === 0) return own;
+        const bulleted = style.display === "list-item" && style.listStyleType !== "none";
+        const marker = bulleted && style.listStylePosition === "outside" ? Number.parseFloat(style.fontSize) * 1.5 : 0;
+        return { ...held, left: Math.min(held.left, own.left) - marker };
+      };
+
+      if (!document.body) return [];
+      const canvas = [document.documentElement, document.body]
+        .map((element) => rgba(getComputedStyle(element).backgroundColor))
+        .reduce((under, color) => over(color, under), [18, 18, 18, 1]);
+      const found = walk(document.body, view, 1, canvas).things.filter(
+        ({ element, box }) => box.right - box.left >= 4 && box.bottom - box.top >= 4 && !covered(element, box),
+      );
+      return thinned(found);
+    };
+
+    /** Whether something else in the document lies over an element wherever it is tried. */
+    const covered = (element, box) => {
+      const places = [
+        [0.5, 0.5],
+        [0.1, 0.5],
+        [0.9, 0.5],
+        [0.3, 0.2],
+        [0.7, 0.8],
+      ];
+      return places.every(([across, down]) => {
+        const stack = element
+          .getRootNode()
+          .elementsFromPoint(
+            box.left + (box.right - box.left) * across,
+            box.top + (box.bottom - box.top) * down,
+          );
+        for (const top of stack) {
+          if (top.contains(element) || element.contains(top)) return false;
+          if (hides(top, element)) return true;
+        }
+        return false;
+      });
+    };
+
+    /** Whether something drawn over an element keeps it from being seen, rather than letting it through. */
+    const hides = (top, element) => {
+      let solid = ["img", "video"].includes(top.localName);
+      for (let above = top; above && !above.contains(element); above = above.parentElement) {
+        const style = getComputedStyle(above);
+        if (Number(style.opacity) < 0.9) return false;
+        solid ||= rgba(style.backgroundColor)[3] > 0.9 || style.backgroundImage !== "none";
+      }
+      return solid;
+    };
+
+    /** As many things as a report holds, without those that are missed least. */
+    const thinned = (things) => {
+      if (things.length <= MOST) return things;
+      const kept = new Set(
+        [...things]
+          .sort((a, b) => WORTH.indexOf(a.kind) - WORTH.indexOf(b.kind) || area(b.box) - area(a.box))
+          .slice(0, MOST),
+      );
+      return things.filter((thing) => kept.has(thing));
+    };
+
+    // --- telling the shell -------------------------------------------------------------------------
+
+    /**
+     * Keeps the shell told, over `port`, of what the document draws. `tell` looks at once,
+     * `changed` looks once the change has had time to be drawn, and `finished` looks at once
+     * and from then on watches a complete document.
+     *
+     * A document that keeps changing is looked at less and less often, down to once in
+     * SLOW_MS, and is back to SOON_MS once it has been still for a while.
+     */
+    const watch = (port) => {
+      const numbers = new WeakMap();
+      let issued = 0;
+      /** Every thing told last, by what it is and reads. */
+      let known = new Map();
+      let toldRoughly = "";
+      let toldExactly = "";
+      let toldAt = -Infinity;
+      let lookedAt = -Infinity;
+      let wait = SOON_MS;
+      let timer = 0;
+      let due = Infinity;
+
+      const later = (delay) => {
+        const at = performance.now() + delay;
+        if (at >= due) return;
+        clearTimeout(timer);
+        due = at;
+        timer = setTimeout(() => tell(), delay);
+      };
+
+      /**
+       * Numbers the things. An element keeps its number, and one that took the place of
+       * another that was the same in every word and has left the document takes over that one's,
+       * so that a script which builds its page anew does not make every element a new one.
+       */
+      const numbered = (things) => {
+        const used = new Set(things.map(({ element }) => numbers.get(element)));
+        const next = new Map();
+        for (const thing of things) {
+          const key = `${thing.kind} ${thing.label}`;
+          if (!numbers.has(thing.element)) {
+            const before = known.get(key);
+            const free = before && !before.element.isConnected && !used.has(before.id);
+            numbers.set(thing.element, free ? before.id : (issued += 1));
+            used.add(numbers.get(thing.element));
+          }
+          thing.id = numbers.get(thing.element);
+          next.set(key, thing);
+        }
+        known = next;
+      };
+
+      const tell = (now = false) => {
+        clearTimeout(timer);
+        timer = 0;
+        due = Infinity;
+        const things = look();
+        numbered(things);
+        lookedAt = performance.now();
+        wait = Math.min(wait * 2, SLOW_MS);
+
+        const exact = [];
+        const rough = [];
+        for (const { id, kind, label, color, box } of things) {
+          const letters = Array.from(label.slice(0, 4 * LONGEST_LABEL));
+          const short = letters.length > LONGEST_LABEL ? `${letters.slice(0, LONGEST_LABEL - 1).join("")}…` : label;
+          const [x, y, w, h] = [box.left, box.top, box.right - box.left, box.bottom - box.top];
+          exact.push({ id, kind, label: short, color, x, y, w, h });
+          const steps = [x / innerWidth, y / innerHeight, w / innerWidth, h / innerHeight];
+          rough.push([id, short.replace(/\d+/g, "0"), color, ...steps.map((share) => Math.round(share * 100))]);
+        }
+        const roughly = JSON.stringify([innerWidth, innerHeight, rough]);
+        const exactly = JSON.stringify(exact);
+        // A clock that counts and a thing that moves by a hair are the same to whoever points
+        // at them, so they are told now and then.
+        const still = toldAt + SLOW_MS - lookedAt;
+        if (roughly !== toldRoughly || (exactly !== toldExactly && (now || still <= 0))) {
+          toldRoughly = roughly;
+          toldExactly = exactly;
+          toldAt = lookedAt;
+          port.postMessage({ width: innerWidth, height: innerHeight, elements: exact });
+        } else if (exactly !== toldExactly) {
+          later(still);
+        }
+        // Styles that animate by themselves change nothing that is watched for.
+        if (document.getAnimations().some((animation) => animation.playState === "running")) later(SLOW_MS);
+      };
+
+      const changed = () => {
+        if (due < Infinity && due - performance.now() <= wait) return;
+        if (performance.now() - lookedAt > 2 * wait) wait = SOON_MS;
+        later(wait);
+      };
+      const finished = () => {
+        tell();
+        wait = SOON_MS;
+      };
+      return { tell, changed, finished };
+    };
+
+    // The shell hands over one port and then writes the surface's document through it: a string
+    // is the next piece of html, and null, which the shell sends once the scene says the
+    // document is complete, closes it. True asks for what the document draws at this moment,
+    // which is otherwise told when it has changed. Opening the document drops this listener, so
+    // nothing but the port can write here afterwards.
+    //
+    // The document's scripts share this realm and can get at the port, for one by replacing
+    // MessagePort.prototype.postMessage before it is next called. So the shell takes what
+    // arrives on the port as the document's own word, which decides no more than when the
+    // document is shown, whether it is loaded again and what it is said to draw.
+    addEventListener("message", (event) => {
+      const [port] = event.ports;
+      if (event.source !== parent || !port) return;
+
+      document.open();
+      document.write(
+        "<!doctype html><style>:where(:root){color-scheme:dark;font-family:system-ui,sans-serif}</style>",
+      );
+      const { tell, changed, finished } = watch(port);
+      // A navigation that replaces the document says so here, and its completion does not. A
+      // document that opens itself again drops these listeners with all the others, and changes
+      // the document's children in doing so, which is the cue to listen again.
+      const leaving = () => port.postMessage("unloading");
+      const listen = () => {
+        addEventListener("pagehide", leaving);
+        addEventListener("resize", changed);
+        addEventListener("load", changed, true);
+        for (const ending of ["transitionend", "animationend"]) document.addEventListener(ending, changed, true);
+      };
+      listen();
+      new MutationObserver(listen).observe(document, { childList: true });
+      new MutationObserver(changed).observe(document, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+      });
+
+      // Whitespace between tags makes a text node, which is not yet anything to show.
+      const hasContent = (body) => Boolean(body?.firstElementChild || body?.textContent.trim());
+      let reported = false;
+      port.onmessage = ({ data }) => {
+        if (data === true) {
+          tell(true);
+          return;
+        }
+        if (data === null) document.close();
+        else document.write(data);
+        // Until the body has something in it there is nothing to show in place of the document
+        // this one replaces, unless this one is complete and is simply empty.
+        if (!reported && (data === null || hasContent(document.body))) {
+          reported = true;
+          requestAnimationFrame(() => port.postMessage("painted"));
+        }
+        if (data === null) finished();
+      };
+    });
+  }
 </script>

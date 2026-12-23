@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tabula_live::{SessionConfig, ToolSpec};
 use tabula_scene::{Op, Placement, SurfaceId};
+use tabula_shell::Point;
 
 use crate::prompts::FRONT_INSTRUCTIONS;
 
@@ -15,6 +16,7 @@ pub(crate) const OPEN_SURFACE: &str = "open_surface";
 pub(crate) const REVISE_SURFACE: &str = "revise_surface";
 pub(crate) const ARRANGE: &str = "arrange";
 pub(crate) const LOOK: &str = "look";
+pub(crate) const HIGHLIGHT: &str = "highlight";
 
 const MAX_ID_CHARS: usize = 40;
 const MAX_TITLE_CHARS: usize = 80;
@@ -40,6 +42,13 @@ pub(crate) const MIN_REFIT_PERCENT: u32 = 20;
 
 /// The most of a document that `look` gives the front model, in characters.
 pub(crate) const MAX_LOOK_CHARS: usize = 24_000;
+
+/// How far off a place may be that `look` is given without saying so, as a share of the screen:
+/// about as well as someone's arm can be followed to a television from beside it.
+const USUAL_SPREAD: f64 = 0.1;
+
+/// The most that a place may be off. More would be half the screen, which is no place.
+const MAX_SPREAD: f64 = 0.4;
 
 /// The most of a refusal that is given back to the model, in characters. A refusal quotes
 /// what the model sent, and what it sent can be any length.
@@ -112,7 +121,7 @@ pub fn tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: REVISE_SURFACE.to_owned(),
-            description: "Have the document of a surface that is on screen written again, in the same place. With mode \"amend\" the writer starts from the document as it is and makes the change you describe, keeping the rest. A document that does not suit the shape its surface has now is laid out to fit as well. With mode \"replace\" it writes a new document from your brief alone. This returns at once and is followed by a notice, like open_surface. The surface keeps showing its old document until the new one starts to arrive. If the surface is still being written, that writing is abandoned and starts over with your change taken into account.".to_owned(),
+            description: "Have the document of a surface that is on screen written again, in the same place. With mode \"amend\" the writer starts from the document as it is and makes the change you describe, keeping the rest. A document that does not suit the shape its surface has now is laid out to fit as well. With mode \"replace\" it writes a new document from your brief alone. This returns at once and is followed by a notice, like open_surface. The surface keeps showing its old document until the new one starts to arrive. If the surface is still being written, that writing is abandoned and starts over with your change taken into account. When the change is to one thing in the document, such as the step the person pointed at, give its number as element: the writer is then told exactly which one is meant, and your brief can call it \"this one\".".to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -126,6 +135,11 @@ pub fn tools() -> Vec<ToolSpec> {
                         "type": "string",
                         "maxLength": MAX_BRIEF_CHARS,
                         "description": format!("For \"amend\", the change to make, such as \"make the steps numbered and add a sixth: enjoy\". For \"replace\", everything the writer needs for the new document, as for open_surface. At most {MAX_BRIEF_CHARS} characters.")
+                    },
+                    "element": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "The number of the one element on this surface that the change is about, as look or the person's pointing gives it. Only for \"amend\". Leave it out when the change is to the document as a whole."
                     }
                 },
                 "required": ["id", "mode", "brief"],
@@ -135,7 +149,7 @@ pub fn tools() -> Vec<ToolSpec> {
         ToolSpec {
             name: ARRANGE.to_owned(),
             description: format!(
-                "Move, resize, raise, retitle or close surfaces. Takes a list of steps that are carried out in order as one change to the screen: if any step is wrong, none of them happens, and the error says which step and why. Surfaces may overlap, and one that was opened or raised later lies on top. Closing a surface that is still being written also stops the writing. A document is laid out for the shape its surface had when it was written. When this call changes a surface's size and leaves it at {shrunk}% or less, or at {grown}% or more, of the width or height its document is laid out for, the document is written again to fit, with the same content. The comparison is with the shape the document is laid out for and not with the size before this call, so small changes add up over several calls. That happens by itself, and the result lists those surfaces as rewriting_to_fit. A complete document stays on screen until the new one starts to arrive, and a document that was still being written from a brief starts over from that brief for the new shape. The person did not ask for that rewrite, so do not announce it, and do not call revise_surface to make such a surface fit. No notice follows when a document has only been written again to fit: results show it as writing until that is done and as complete afterwards, and you should not wait for it. A notice does follow if the fitting fails, and a document you asked for and are still waiting on brings its notice as before. A document whose fitting ran into the length limit is not fitted again. When this call leaves such a surface in a shape its document does not suit, the result lists it as too_long_to_fit: the document stays as it is and may not sit well there. You can give the surface a shape closer to the one it had, or have the document replaced with a shorter one, which you do with revise_surface in mode \"replace\" and a brief that asks for less.",
+                "Move, resize, raise, retitle or close surfaces. Takes a list of steps that are carried out in order as one change to the screen: if any step is wrong, none of them happens, and the error says which step and why. Surfaces may overlap, and one that was opened or raised later lies on top. Closing a surface that is still being written also stops the writing. A document is laid out for the shape its surface had when it was written. When this call changes a surface's size and leaves it at {shrunk}% or less, or at {grown}% or more, of the width or height its document is laid out for, the document is written again to fit, with the same content. The comparison is with the shape the document is laid out for and not with the size before this call, so small changes add up over several calls. That happens by itself, and the result lists those surfaces as rewriting_to_fit. A complete document stays on screen until the new one starts to arrive, and a document that was still being written from a brief starts over from that brief for the new shape. The person did not ask for that rewrite, so do not announce it, and do not call revise_surface to make such a surface fit. No notice follows when a document has only been written again to fit: results show it as writing until that is done and as complete afterwards, and you should not wait for it. A notice does follow if the fitting fails, and a document you asked for and are still waiting on brings its notice as before. A document whose fitting ran into the length limit is not fitted again. When this call changes the size of such a surface and leaves it in a shape its document does not suit, the result lists it as too_long_to_fit: the document stays as it is and may not sit well there. You can give the surface a shape closer to the one its document is laid out for, which is the one it had before the fitting that failed, or have the document replaced with a shorter one, which you do with revise_surface in mode \"replace\" and a brief that asks for less.",
                 shrunk = 100 - MIN_REFIT_PERCENT,
                 grown = 10_000 / (100 - MIN_REFIT_PERCENT),
             ),
@@ -201,15 +215,42 @@ pub fn tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: LOOK.to_owned(),
-            description: format!("See what is on the screen now: every surface from back to front with its id, title, placement and whether its document is complete, still being written or failed. Give an id to also get that surface's document as HTML, for when you need to know exactly what it says. Of a document longer than {MAX_LOOK_CHARS} characters you get the first {MAX_LOOK_CHARS}, marked as truncated."),
+            description: format!("See what is on the screen now: every surface from back to front with its id, title, placement and whether its document is complete, still being written or failed. Give an id to also get that surface's document: its HTML, for when you need to know exactly what it says, and its elements, which are the things on it that a person could point at. Of a document longer than {MAX_LOOK_CHARS} characters you get the first {MAX_LOOK_CHARS}, marked as truncated. Give near instead to learn what is at a place on the screen, for when you can tell only roughly where the person is pointing: you get the few elements they most likely mean, the likeliest first. Position alone is a guess, so let what they said choose among them: \"the red one\" is the red one, even when it comes third. Each element is a line such as: 37: list item \"Warm the pot\", green, left, inside 35. That is its number, by which other tools take it, what it is, what it reads, its colour when that sets it apart, where on the screen it is, and the element it lies in. A number belongs to one element for good, and is no longer known once that element has gone from the screen."),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "id": {
                         "type": "string",
                         "description": "The id of a surface whose document you want to read. Leave it out for the overview alone."
+                    },
+                    "near": {
+                        "type": "object",
+                        "description": format!("A place on the screen. x and y are where it is, in fractions of the screen measured from its top-left corner, so x 0.5, y 0.5 is the middle. within is how far off that may be, as a fraction of the screen too: {USUAL_SPREAD} when you leave it out, more when you are less sure, and at most {MAX_SPREAD}. Give id or near, not both."),
+                        "properties": {
+                            "x": { "type": "number", "minimum": 0, "maximum": 1 },
+                            "y": { "type": "number", "minimum": 0, "maximum": 1 },
+                            "within": { "type": "number", "minimum": 0, "maximum": MAX_SPREAD }
+                        },
+                        "required": ["x", "y"],
+                        "additionalProperties": false
                     }
                 },
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: HIGHLIGHT.to_owned(),
+            description: "Draw a frame around one element on the screen for a few seconds, so that the person sees which one you mean. Use it to ask \"this one?\" when you are not sure what they pointed at, or to show what you are talking about. It fades by itself and changes nothing. To mark several elements, call it once for each.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "element": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "The number of the element, as look or the person's pointing gives it."
+                    }
+                },
+                "required": ["element"],
                 "additionalProperties": false
             }),
         },
@@ -229,14 +270,25 @@ pub(crate) enum Command {
         id: SurfaceId,
         mode: Mode,
         brief: String,
+        /// The element the change is about, when it is about one.
+        element: Option<u64>,
     },
     /// One scene op for each step of the call, in the same order.
     Arrange {
         ops: Vec<Op>,
     },
-    Look {
-        id: Option<SurfaceId>,
+    Look(Look),
+    Highlight {
+        element: u64,
     },
+}
+
+/// What a look is taken at, besides the screen as a whole.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Look {
+    Screen,
+    Document(SurfaceId),
+    Near { place: Point, within: f64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -261,6 +313,7 @@ struct ReviseArguments {
     id: String,
     mode: Mode,
     brief: String,
+    element: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -273,6 +326,21 @@ struct ArrangeArguments {
 #[serde(deny_unknown_fields)]
 struct LookArguments {
     id: Option<String>,
+    near: Option<NearArguments>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NearArguments {
+    x: f64,
+    y: f64,
+    within: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HighlightArguments {
+    element: u64,
 }
 
 #[derive(Deserialize)]
@@ -309,10 +377,19 @@ fn checked(name: &str, arguments: Value) -> Result<Command, String> {
         }
         REVISE_SURFACE => {
             let arguments: ReviseArguments = object(arguments)?;
+            if arguments.mode == Mode::Replace && arguments.element.is_some() {
+                return Err(
+                    "element: only a change made with mode \"amend\" can be about one element. \
+                     With \"replace\" the writer never sees the document that element is in, so \
+                     leave it out and say in the brief what the new document should show."
+                        .to_owned(),
+                );
+            }
             Ok(Command::Revise {
                 id: surface_id("id", arguments.id)?,
                 mode: arguments.mode,
                 brief: brief(arguments.brief)?,
+                element: arguments.element,
             })
         }
         ARRANGE => {
@@ -335,13 +412,29 @@ fn checked(name: &str, arguments: Value) -> Result<Command, String> {
         }
         LOOK => {
             let arguments: LookArguments = object(arguments)?;
-            Ok(Command::Look {
-                id: arguments.id.map(|id| surface_id("id", id)).transpose()?,
-            })
+            Ok(Command::Look(match (arguments.id, arguments.near) {
+                (None, None) => Look::Screen,
+                (Some(id), None) => Look::Document(surface_id("id", id)?),
+                (None, Some(near)) => {
+                    let (place, within) = near_place(near)?;
+                    Look::Near { place, within }
+                }
+                (Some(_), Some(_)) => {
+                    return Err(
+                        "near: give id to read one surface's document or near to learn what is at \
+                         a place, not both. A place can be on any surface."
+                            .to_owned(),
+                    );
+                }
+            }))
+        }
+        HIGHLIGHT => {
+            let HighlightArguments { element } = object(arguments)?;
+            Ok(Command::Highlight { element })
         }
         other => Err(format!(
             "there is no tool called `{}`. The tools are {OPEN_SURFACE}, {REVISE_SURFACE}, \
-             {ARRANGE} and {LOOK}.",
+             {ARRANGE}, {LOOK} and {HIGHLIGHT}.",
             quoted(other)
         )),
     }
@@ -378,6 +471,23 @@ fn op(step: Value) -> Result<Op, String> {
             id: surface_id("id", id)?,
         },
     })
+}
+
+fn near_place(NearArguments { x, y, within }: NearArguments) -> Result<(Point, f64), String> {
+    let place = Point { x, y };
+    if !place.is_on_stage() {
+        return Err(
+            "near: x and y are fractions of the screen and must both be between 0 and 1".to_owned(),
+        );
+    }
+    let within = within.unwrap_or(USUAL_SPREAD);
+    if !(0.0..=MAX_SPREAD).contains(&within) {
+        return Err(format!(
+            "near: within must be between 0 and {MAX_SPREAD}. When you cannot tell where the \
+             person points any better than that, ask them."
+        ));
+    }
+    Ok((place, within))
 }
 
 fn surface_id(field: &str, id: String) -> Result<SurfaceId, String> {
@@ -505,14 +615,83 @@ mod tests {
                 id: id("tea-guide"),
                 mode: Mode::Amend,
                 brief: "Add a sixth step.".to_owned(),
+                element: None,
             })
         );
-        assert_eq!(parse(LOOK, json!({})), Ok(Command::Look { id: None }));
+        assert_eq!(
+            parse(
+                REVISE_SURFACE,
+                json!({ "id": "guide", "mode": "amend", "brief": "Make this one red.", "element": 37 })
+            ),
+            Ok(Command::Revise {
+                id: id("guide"),
+                mode: Mode::Amend,
+                brief: "Make this one red.".to_owned(),
+                element: Some(37),
+            })
+        );
+        assert_eq!(parse(LOOK, json!({})), Ok(Command::Look(Look::Screen)));
         assert_eq!(
             parse(LOOK, json!({ "id": "timer" })),
-            Ok(Command::Look {
-                id: Some(id("timer"))
-            })
+            Ok(Command::Look(Look::Document(id("timer"))))
+        );
+        let near = |within| {
+            Ok(Command::Look(Look::Near {
+                place: Point { x: 0.7, y: 0.0 },
+                within,
+            }))
+        };
+        assert_eq!(
+            parse(LOOK, json!({ "near": { "x": 0.7, "y": 0 } })),
+            near(0.1)
+        );
+        assert_eq!(
+            parse(
+                LOOK,
+                json!({ "near": { "x": 0.7, "y": 0, "within": 0.25 } })
+            ),
+            near(0.25)
+        );
+        assert_eq!(
+            parse(HIGHLIGHT, json!({ "element": 37 })),
+            Ok(Command::Highlight { element: 37 })
+        );
+    }
+
+    #[test]
+    fn a_place_or_an_element_that_cannot_be_meant_is_refused() {
+        let near = |near: Value| refusal(LOOK, json!({ "near": near }));
+
+        assert_eq!(
+            near(json!({ "x": 1.2, "y": 0.5 })),
+            "near: x and y are fractions of the screen and must both be between 0 and 1"
+        );
+        assert_eq!(
+            near(json!({ "x": 0.5, "y": 0.5, "within": 0.5 })),
+            "near: within must be between 0 and 0.4. When you cannot tell where the person points \
+             any better than that, ask them."
+        );
+        assert_eq!(near(json!({ "x": 0.5 })), "arguments: missing field `y`");
+        assert_eq!(
+            refusal(
+                LOOK,
+                json!({ "id": "guide", "near": { "x": 0.5, "y": 0.5 } })
+            ),
+            "near: give id to read one surface's document or near to learn what is at a place, \
+             not both. A place can be on any surface."
+        );
+        assert_eq!(
+            refusal(
+                REVISE_SURFACE,
+                json!({ "id": "guide", "mode": "replace", "brief": "A timer.", "element": 3 })
+            ),
+            "element: only a change made with mode \"amend\" can be about one element. With \
+             \"replace\" the writer never sees the document that element is in, so leave it out \
+             and say in the brief what the new document should show."
+        );
+        assert_eq!(
+            refusal(HIGHLIGHT, json!({ "element": "the red one" })),
+            "arguments: invalid type: string \"the red one\", expected u64"
         );
     }
 
@@ -621,7 +800,7 @@ mod tests {
         assert_eq!(
             refusal("write_html", json!({})),
             "there is no tool called `write_html`. The tools are open_surface, revise_surface, \
-             arrange and look."
+             arrange, look and highlight."
         );
     }
 
@@ -691,7 +870,7 @@ mod tests {
             refusal(&long, json!({})),
             format!(
                 "there is no tool called `{start}…`. The tools are open_surface, \
-                 revise_surface, arrange and look."
+                 revise_surface, arrange, look and highlight."
             )
         );
         let mut arguments = serde_json::Map::new();
@@ -756,6 +935,11 @@ mod tests {
         );
         assert_eq!(MIN_REFIT_PERCENT, 20);
         assert!(described(LOOK).contains("longer than 24000 characters"));
+        let near = properties(LOOK)["near"].clone();
+        assert_eq!(near["properties"]["within"]["maximum"], json!(MAX_SPREAD));
+        let within = near["description"].as_str().unwrap();
+        assert!(within.contains("0.1 when you leave it out") && within.contains("at most 0.4"));
+        assert_eq!((USUAL_SPREAD, MAX_SPREAD), (0.1, 0.4));
         assert!(FRONT_INSTRUCTIONS.contains("at most 8000 characters"));
         assert!(FRONT_INSTRUCTIONS.contains("at most 8 surfaces"));
         assert!(FRONT_INSTRUCTIONS.contains("at most 8 turns of calls in a row"));

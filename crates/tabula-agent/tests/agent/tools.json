@@ -69,7 +69,7 @@
   },
   {
     "name": "revise_surface",
-    "description": "Have the document of a surface that is on screen written again, in the same place. With mode \"amend\" the writer starts from the document as it is and makes the change you describe, keeping the rest. A document that does not suit the shape its surface has now is laid out to fit as well. With mode \"replace\" it writes a new document from your brief alone. This returns at once and is followed by a notice, like open_surface. The surface keeps showing its old document until the new one starts to arrive. If the surface is still being written, that writing is abandoned and starts over with your change taken into account.",
+    "description": "Have the document of a surface that is on screen written again, in the same place. With mode \"amend\" the writer starts from the document as it is and makes the change you describe, keeping the rest. A document that does not suit the shape its surface has now is laid out to fit as well. With mode \"replace\" it writes a new document from your brief alone. This returns at once and is followed by a notice, like open_surface. The surface keeps showing its old document until the new one starts to arrive. If the surface is still being written, that writing is abandoned and starts over with your change taken into account. When the change is to one thing in the document, such as the step the person pointed at, give its number as element: the writer is then told exactly which one is meant, and your brief can call it \"this one\".",
     "parameters": {
       "additionalProperties": false,
       "properties": {
@@ -77,6 +77,11 @@
           "description": "For \"amend\", the change to make, such as \"make the steps numbered and add a sixth: enjoy\". For \"replace\", everything the writer needs for the new document, as for open_surface. At most 8000 characters.",
           "maxLength": 8000,
           "type": "string"
+        },
+        "element": {
+          "description": "The number of the one element on this surface that the change is about, as look or the person's pointing gives it. Only for \"amend\". Leave it out when the change is to the document as a whole.",
+          "minimum": 1,
+          "type": "integer"
         },
         "id": {
           "description": "The id of a surface that is on screen.",
@@ -101,7 +106,7 @@
   },
   {
     "name": "arrange",
-    "description": "Move, resize, raise, retitle or close surfaces. Takes a list of steps that are carried out in order as one change to the screen: if any step is wrong, none of them happens, and the error says which step and why. Surfaces may overlap, and one that was opened or raised later lies on top. Closing a surface that is still being written also stops the writing. A document is laid out for the shape its surface had when it was written. When this call changes a surface's size and leaves it at 80% or less, or at 125% or more, of the width or height its document is laid out for, the document is written again to fit, with the same content. The comparison is with the shape the document is laid out for and not with the size before this call, so small changes add up over several calls. That happens by itself, and the result lists those surfaces as rewriting_to_fit. A complete document stays on screen until the new one starts to arrive, and a document that was still being written from a brief starts over from that brief for the new shape. The person did not ask for that rewrite, so do not announce it, and do not call revise_surface to make such a surface fit. No notice follows when a document has only been written again to fit: results show it as writing until that is done and as complete afterwards, and you should not wait for it. A notice does follow if the fitting fails, and a document you asked for and are still waiting on brings its notice as before. A document whose fitting ran into the length limit is not fitted again. When this call leaves such a surface in a shape its document does not suit, the result lists it as too_long_to_fit: the document stays as it is and may not sit well there. You can give the surface a shape closer to the one it had, or have the document replaced with a shorter one, which you do with revise_surface in mode \"replace\" and a brief that asks for less.",
+    "description": "Move, resize, raise, retitle or close surfaces. Takes a list of steps that are carried out in order as one change to the screen: if any step is wrong, none of them happens, and the error says which step and why. Surfaces may overlap, and one that was opened or raised later lies on top. Closing a surface that is still being written also stops the writing. A document is laid out for the shape its surface had when it was written. When this call changes a surface's size and leaves it at 80% or less, or at 125% or more, of the width or height its document is laid out for, the document is written again to fit, with the same content. The comparison is with the shape the document is laid out for and not with the size before this call, so small changes add up over several calls. That happens by itself, and the result lists those surfaces as rewriting_to_fit. A complete document stays on screen until the new one starts to arrive, and a document that was still being written from a brief starts over from that brief for the new shape. The person did not ask for that rewrite, so do not announce it, and do not call revise_surface to make such a surface fit. No notice follows when a document has only been written again to fit: results show it as writing until that is done and as complete afterwards, and you should not wait for it. A notice does follow if the fitting fails, and a document you asked for and are still waiting on brings its notice as before. A document whose fitting ran into the length limit is not fitted again. When this call changes the size of such a surface and leaves it in a shape its document does not suit, the result lists it as too_long_to_fit: the document stays as it is and may not sit well there. You can give the surface a shape closer to the one its document is laid out for, which is the one it had before the fitting that failed, or have the document replaced with a shorter one, which you do with revise_surface in mode \"replace\" and a brief that asks for less.",
     "parameters": {
       "additionalProperties": false,
       "properties": {
@@ -252,15 +257,59 @@
   },
   {
     "name": "look",
-    "description": "See what is on the screen now: every surface from back to front with its id, title, placement and whether its document is complete, still being written or failed. Give an id to also get that surface's document as HTML, for when you need to know exactly what it says. Of a document longer than 24000 characters you get the first 24000, marked as truncated.",
+    "description": "See what is on the screen now: every surface from back to front with its id, title, placement and whether its document is complete, still being written or failed. Give an id to also get that surface's document: its HTML, for when you need to know exactly what it says, and its elements, which are the things on it that a person could point at. Of a document longer than 24000 characters you get the first 24000, marked as truncated. Give near instead to learn what is at a place on the screen, for when you can tell only roughly where the person is pointing: you get the few elements they most likely mean, the likeliest first. Position alone is a guess, so let what they said choose among them: \"the red one\" is the red one, even when it comes third. Each element is a line such as: 37: list item \"Warm the pot\", green, left, inside 35. That is its number, by which other tools take it, what it is, what it reads, its colour when that sets it apart, where on the screen it is, and the element it lies in. A number belongs to one element for good, and is no longer known once that element has gone from the screen.",
     "parameters": {
       "additionalProperties": false,
       "properties": {
         "id": {
           "description": "The id of a surface whose document you want to read. Leave it out for the overview alone.",
           "type": "string"
+        },
+        "near": {
+          "additionalProperties": false,
+          "description": "A place on the screen. x and y are where it is, in fractions of the screen measured from its top-left corner, so x 0.5, y 0.5 is the middle. within is how far off that may be, as a fraction of the screen too: 0.1 when you leave it out, more when you are less sure, and at most 0.4. Give id or near, not both.",
+          "properties": {
+            "within": {
+              "maximum": 0.4,
+              "minimum": 0,
+              "type": "number"
+            },
+            "x": {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            "y": {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ],
+          "type": "object"
         }
       },
+      "type": "object"
+    }
+  },
+  {
+    "name": "highlight",
+    "description": "Draw a frame around one element on the screen for a few seconds, so that the person sees which one you mean. Use it to ask \"this one?\" when you are not sure what they pointed at, or to show what you are talking about. It fades by itself and changes nothing. To mark several elements, call it once for each.",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "element": {
+          "description": "The number of the element, as look or the person's pointing gives it.",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "element"
+      ],
       "type": "object"
     }
   }

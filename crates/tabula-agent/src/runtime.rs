@@ -6,19 +6,20 @@ use std::mem;
 use serde_json::{Value, json};
 use tabula_live::{Event, Input, LiveError, Session};
 use tabula_scene::{Content, Op, OpError, Patch, PatchError, Placement, Scene, Surface, SurfaceId};
-use tabula_shell::ShellHandle;
+use tabula_shell::{Element, PersonInput, ShellHandle, SurfaceView, View};
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 
 use crate::captions::Captions;
+use crate::pointing::{self, Pointed};
 use crate::tools::{
-    self, Command, MAX_BRIEF_CHARS, MAX_LOOK_CHARS, MAX_SURFACES, MIN_REFIT_PERCENT, Mode,
+    self, Command, Look, MAX_BRIEF_CHARS, MAX_LOOK_CHARS, MAX_SURFACES, MIN_REFIT_PERCENT, Mode,
 };
 use crate::with_causes;
 use crate::writer::{Chunk, Commission, Failure, Outcome, Writer, percent};
 
-/// How many inputs may wait for the session before typed lines are left with the shell, which
-/// then keeps the page that sent them waiting.
+/// How many inputs may wait for the session before what the person does is left with the shell,
+/// which then keeps the page they do it on waiting.
 const MAX_WAITING_INPUTS: usize = 64;
 
 /// Pieces of documents that have been written and not yet put on screen. A writer that gets
@@ -47,6 +48,13 @@ const FAILURE_NOTE: &str = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta c
     font: 500 4.5vmin/1.3 system-ui, sans-serif; text-align: center; }\n</style>\n</head>\n\
     <body>\n<p>This could not be written.</p>\n</body>\n</html>\n";
 
+/// What stands in for the elements of a surface while no page has said what is drawn on it.
+const NOT_KNOWN_YET: &str = "not known yet, as this has only just been put on screen or no screen is \
+    connected. Look again in a moment.";
+
+/// What stands in for the elements at a place when there are none.
+const NOTHING_THERE: &str = "nothing is there or close to it";
+
 /// What the person is told when the session with the front model fails.
 const SESSION_LOST: &str =
     "I can't reach the model I think with, so I can't answer. Start me again once that is fixed.";
@@ -73,8 +81,7 @@ pub enum Trouble {
     WritingFailed { surface: SurfaceId, detail: String },
     /// The session with the front model failed or reached the longest it may last, which ends
     /// the runtime. `detail` is why, with everything that led to it. [`Runtime::run`] returns it
-    /// as well,
-    /// but someone who waits to stop the system only learns of it here.
+    /// as well, but someone who waits to stop the system only learns of it here.
     SessionEnded { detail: String },
 }
 
@@ -140,6 +147,13 @@ impl fmt::Debug for Tell {
 /// again whole, so the runtime starts no other for that document: the session is told that it
 /// may not suit its surface. A screen that changes size itself has nothing written again.
 ///
+/// What the person points at is kept until they say something, and goes to the session in the
+/// same [`Input::Text`] as the line that follows, ahead of it and wrapped in `<pointing>` tags.
+/// A click by itself asks for nothing and means little until something is said about it, so it
+/// makes the front model neither speak nor think, and a pointing that no line follows for half
+/// a minute is forgotten. An [`Input::Notice`] would not do, as the front model answers one of
+/// those as it arrives. The person sees what they hit from the shell, which marks it at once.
+///
 /// Every patch is written against the scene's current revision and applied by the one task
 /// that runs [`Runtime::run`], so none is ever stale.
 #[derive(Debug)]
@@ -148,7 +162,9 @@ pub struct Runtime {
     shell: ShellHandle,
     inputs: mpsc::Sender<Input>,
     events: mpsc::Receiver<Result<Event, LiveError>>,
-    lines: mpsc::Receiver<String>,
+    person: mpsc::Receiver<PersonInput>,
+    /// What the person has pointed at since they last said something.
+    pointed: Pointed,
     /// What the session has not had room for yet, oldest first.
     waiting: VecDeque<Input>,
     captions: Captions,
@@ -171,7 +187,7 @@ struct Document {
     /// the surface has been whole, and is not looked at then.
     laid_out_for: Placement,
     /// Whether a fitting of the whole document ran into the output limit, which one after it
-    /// would do as well. A change that was cut off does not say so, since it may have been the
+    /// would most likely do as well. A change that was cut off does not say so, since it may have been the
     /// change that was too long. Any writing that is finished clears it.
     too_long_to_fit: bool,
     state: State,
@@ -320,11 +336,11 @@ impl Runtime {
     /// A runtime with an empty scene.
     ///
     /// `session` is a live session connected with [`session_config`](crate::session_config),
-    /// `lines` the typed lines of the shell that `shell` belongs to.
+    /// `person` the [`input`](tabula_shell::Shell::input) of the shell that `shell` belongs to.
     pub fn new(
         session: Session,
         shell: ShellHandle,
-        lines: mpsc::Receiver<String>,
+        person: mpsc::Receiver<PersonInput>,
         writer: Writer,
     ) -> Self {
         let (chunk_sender, chunks) = mpsc::channel(CHUNK_CAPACITY);
@@ -333,7 +349,8 @@ impl Runtime {
             shell,
             inputs: session.inputs,
             events: session.events,
-            lines,
+            person,
+            pointed: Pointed::default(),
             waiting: VecDeque::new(),
             captions: Captions::default(),
             writer,
@@ -353,14 +370,15 @@ impl Runtime {
         self
     }
 
-    /// Runs until the shell stops sending lines or the session ends. A session that failed is
-    /// an error. Before this returns, the person is told in a message that stands on every
-    /// page until the shell stops, and that a page opened later is shown too. However it ends,
-    /// no document is left open: a surface whose document was still being written goes back
-    /// to the document it had, or shows the note that it could not be written.
+    /// Runs until the shell stops sending what the person does or the session ends. A session
+    /// that failed or reached the longest it may last is an error. Before this returns, the
+    /// person is told in a message that stands on every page until the shell stops, and that a
+    /// page opened later is shown too. However it ends, no document is left open: a surface
+    /// whose document was still being written goes back to the document it had, or shows the
+    /// note that it could not be written.
     ///
-    /// The runtime takes the typed lines with it when it ends, which makes the shell take the
-    /// input off every page: a line typed after that would reach no one.
+    /// The runtime takes the shell's input with it when it ends, which makes the shell take the
+    /// text line off every page: a line typed after that would reach no one.
     ///
     /// Dropping the future stops the runtime where it stands, and every document that is
     /// being written with it, so those stay open on screen. To stop it and leave the screen
@@ -377,9 +395,13 @@ impl Runtime {
         let ended = loop {
             tokio::select! {
                 () = &mut stop => break Ok(()),
-                line = self.lines.recv(), if self.waiting.len() < MAX_WAITING_INPUTS => {
-                    match line {
-                        Some(line) => self.waiting.push_back(Input::Text(line)),
+                input = self.person.recv(), if self.waiting.len() < MAX_WAITING_INPUTS => {
+                    match input {
+                        Some(PersonInput::Line(line)) => {
+                            let line = self.pointed.go_with(line, &self.shell.view());
+                            self.waiting.push_back(Input::Text(line));
+                        }
+                        Some(PersonInput::Pointing(pointing)) => self.pointed.add(pointing),
                         None => break Ok(()),
                     }
                 }
@@ -508,7 +530,16 @@ impl Runtime {
                 );
                 Ok(json!({ "status": "writing", "id": id, "screen": self.screen() }))
             }
-            Command::Revise { id, mode, brief } => {
+            Command::Revise {
+                id,
+                mode,
+                brief,
+                element,
+            } => {
+                let brief = match element {
+                    Some(element) => format!("{brief}\n\n{}", self.about(&id, element)?),
+                    None => brief,
+                };
                 self.revise(&id, mode, brief)?;
                 Ok(json!({ "status": "writing", "id": id, "screen": self.screen() }))
             }
@@ -554,17 +585,93 @@ impl Runtime {
                 }
                 Ok(result)
             }
-            Command::Look { id: None } => Ok(json!({ "screen": self.screen() })),
-            Command::Look { id: Some(id) } => {
+            Command::Look(Look::Screen) => Ok(json!({ "screen": self.screen() })),
+            Command::Look(Look::Document(id)) => {
                 let (_, html) = self.shown(&id)?;
                 let shown: String = html.chars().take(MAX_LOOK_CHARS).collect();
                 let truncated = shown.len() < html.len();
+                let view = self.shell.view();
+                let elements = view.surface(&id).and_then(pointing::listed);
                 Ok(json!({
                     "screen": self.screen(),
-                    "document": { "id": id, "html": shown, "truncated": truncated },
+                    "document": {
+                        "id": id,
+                        "html": shown,
+                        "truncated": truncated,
+                        "elements": elements.map_or_else(|| json!(NOT_KNOWN_YET), Value::from),
+                    },
+                }))
+            }
+            Command::Look(Look::Near { place, within }) => {
+                let likeliest: Vec<String> = self
+                    .shell
+                    .view()
+                    .around(place, within)
+                    .iter()
+                    .map(|found| {
+                        let only_near = if found.hit { "" } else { ", near that place" };
+                        let line = pointing::in_a_line(&found.element);
+                        format!("{line}, on surface `{}`{only_near}", found.surface)
+                    })
+                    .collect();
+                let likeliest = if likeliest.is_empty() {
+                    json!(NOTHING_THERE)
+                } else {
+                    json!(likeliest)
+                };
+                Ok(json!({ "screen": self.screen(), "likeliest_first": likeliest }))
+            }
+            Command::Highlight { element } => {
+                let view = self.shell.view();
+                let (surface, element) = self.known(&view, element)?;
+                if let Some(above) = view.hidden_by(element.id) {
+                    return Err(format!(
+                        "element: element {} is on surface `{}`, where surface `{above}` covers \
+                         it. Raise surface `{}` or move one of the two with {}, and then \
+                         highlight it.",
+                        element.id,
+                        surface.id,
+                        surface.id,
+                        tools::ARRANGE
+                    ));
+                }
+                self.shell.highlight(surface.id.clone(), element.bounds);
+                Ok(json!({
+                    "status": "highlighted",
+                    "element": pointing::in_a_line(element),
                 }))
             }
         }
+    }
+
+    /// The element with this number, which has to be on screen.
+    fn known<'a>(
+        &self,
+        view: &'a View,
+        element: u64,
+    ) -> Result<(&'a SurfaceView, &'a Element), String> {
+        view.element(element).ok_or_else(|| {
+            format!(
+                "element: there is no element {element} on the screen. An element goes when its \
+                 document is written again or changes by itself, and its number goes with it. \
+                 Use {} to see what is there now.",
+                tools::LOOK
+            )
+        })
+    }
+
+    /// Which thing in its document a change to a surface is about, in words for the writer.
+    fn about(&self, id: &SurfaceId, element: u64) -> Result<String, String> {
+        self.shown(id)?;
+        let view = self.shell.view();
+        let (surface, element) = self.known(&view, element)?;
+        if surface.id != *id {
+            return Err(format!(
+                "element: element {} is on surface `{}`, not on `{id}`. Nothing was changed.",
+                element.id, surface.id
+            ));
+        }
+        Ok(pointing::about(surface, element))
     }
 
     /// The surface with this id and the document it shows, as far as that has come.

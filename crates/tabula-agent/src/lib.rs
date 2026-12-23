@@ -7,8 +7,9 @@
 //! - [`TextProvider`] is a [`tabula_live::Provider`] played by any [`tabula_model::Model`]:
 //!   text mode, where typed lines stand in for speech.
 //! - [`Runtime`] owns the [`Scene`](tabula_scene::Scene). It feeds the shell's typed lines
-//!   to a live session, shows what is said as captions, carries out the session's tool calls
-//!   and reports every change of the scene to the shell.
+//!   to a live session along with what the person pointed at before them, shows what is said as
+//!   captions, carries out the session's tool calls and reports every change of the scene to
+//!   the shell.
 //! - [`tools`] are what the front model changes the screen with, and [`session_config`] is
 //!   the session that offers them.
 //! - [`Writer`] writes one document from a brief.
@@ -28,10 +29,10 @@
 //! use tabula_shell::{Shell, ShellConfig};
 //!
 //! let mut shell = Shell::bind("127.0.0.1:0".parse()?, ShellConfig { text_mode: true }).await?;
-//! let lines = shell.lines.take().ok_or("text mode is on")?;
+//! let input = shell.input.take().ok_or("text mode is on")?;
 //! let session = TextProvider::new(front).connect(session_config()).await?;
 //! println!("open {}", shell.url());
-//! let runtime = Runtime::new(session, shell.handle.clone(), lines, Writer::new(writer))
+//! let runtime = Runtime::new(session, shell.handle.clone(), input, Writer::new(writer))
 //!     .on_trouble(|trouble| eprintln!("{trouble}"));
 //! tabula_agent::serve(runtime, shell, async {
 //!     let _ = tokio::signal::ctrl_c().await;
@@ -43,6 +44,7 @@
 
 mod captions;
 mod fence;
+mod pointing;
 mod prompts;
 mod retry;
 mod runtime;
@@ -83,10 +85,10 @@ pub(crate) fn release(mut stream: ResponseStream) {
 /// page is left holding an unfinished one. Every page is sent the last of the screen and of
 /// the captions before its connection closes.
 ///
-/// A session that fails does not take the screen down with it. The runtime reports it as
-/// [`Trouble::SessionEnded`], and the shell keeps serving the last screen, without the input
-/// and under the standing message that tells the person, until `stop` resolves. The failure is
-/// then returned.
+/// A session that fails, or reaches the longest it may last, does not take the screen down with
+/// it. The runtime reports it as [`Trouble::SessionEnded`], and the shell keeps serving the last
+/// screen, without the input and under the standing message that tells the person, until `stop`
+/// resolves. Why it ended is then returned.
 pub async fn serve(
     runtime: Runtime,
     shell: Shell,

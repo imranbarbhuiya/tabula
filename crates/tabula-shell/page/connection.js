@@ -2,13 +2,19 @@
  * @typedef {import("./stage.js").Scene} Scene
  * @typedef {import("./stage.js").Op} Op
  * @typedef {import("./captions.js").Caption} Caption
+ * @typedef {import("./surface.js").Bounds} Bounds
+ * @typedef {import("./surface.js").Drawn} Drawn
  * @typedef {{type: "hello", text_mode: boolean, max_message_bytes: number, max_stage_side: number}
  *   | {type: "scene", epoch: string, scene: Scene}
  *   | {type: "ops", revision: number, ops: Op[]}
  *   | ({type: "caption"} & Caption)
  *   | {type: "standing", text: string | null}
+ *   | {type: "highlight", by: "user" | "model", surface: string, bounds: Bounds}
  *   | {type: "text_mode_ended"}} ServerMessage
- * @typedef {{type: "text", line: string} | {type: "stage", width: number, height: number}} ClientMessage
+ * @typedef {{type: "text", line: string}
+ *   | {type: "stage", width: number, height: number}
+ *   | {type: "elements", epoch: string, revision: number, surface: string, elements: Drawn[]}
+ *   | {type: "point", x: number, y: number}} ClientMessage
  * @typedef {"sent" | "offline" | "too_large"} Sent
  */
 

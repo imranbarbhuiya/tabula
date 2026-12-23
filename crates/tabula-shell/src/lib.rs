@@ -4,8 +4,9 @@
 //! [`Shell::bind`] serves the page and one WebSocket endpoint, `/ws`. The runtime keeps the
 //! authoritative [`Scene`](tabula_scene::Scene) and, after every patch it applies, calls
 //! [`ShellHandle::applied`] with the ops and the scene they produced. Every connected page
-//! mirrors that scene, and typed lines come back on [`Shell::lines`] when text mode is on. A
-//! page also says how large its stage is, which [`ShellHandle::stage_size`] gives.
+//! mirrors that scene, and typed lines come back on [`Shell::input`] when text mode is on. A
+//! page also says how large its stage is, which [`ShellHandle::stage_size`] gives, and what is
+//! drawn on it, which [`ShellHandle::view`] gives.
 //!
 //! # Protocol
 //!
@@ -29,10 +30,11 @@
 //! so nothing on screen is rebuilt. Any other scene, on a new connection or in the middle of
 //! one, replaces everything the page holds.
 //!
-//! A `caption` is shown for a while and fades. A `standing` message stays until the next one
+//! A `caption` is shown for a while and fades, and so is a `highlight`, which marks a part of a
+//! surface. A `standing` message stays until the next one
 //! replaces it or takes it away, and is part of what a new page catches up on, so it is how a
 //! page is told what holds until further notice. Text mode ends when the receiver of
-//! [`Shell::lines`] is dropped or closed: connected pages are sent `text_mode_ended` and take
+//! [`Shell::input`] is dropped or closed: connected pages are sent `text_mode_ended` and take
 //! their input away, and a page that connects afterwards is greeted with text mode off.
 //!
 //! A page answers `hello` with `stage`, the size of the area it places surfaces in, and sends
@@ -40,6 +42,28 @@
 //! `hello` said is believed, ends the connection, so a page keeps such a size to itself. With
 //! several pages connected, the stage is as large as the latest of their reports says, and a
 //! page that leaves takes its report with it.
+//!
+//! # Elements and pointing
+//!
+//! A page sends `elements` for each surface that shows a document: what a person could mean when
+//! they point, as [`Element`]s, with boxes in shares of the stage. It collects them inside the
+//! surface's frame, from what is really drawn: headings, list items, table rows and cells,
+//! images, drawings and their parts, blocks that are set apart from what is around them, and
+//! text that stands by itself. Of things nested in one another it reports the one a person would
+//! mean, and leaves out what cannot be seen. It sends them again when they have changed, at
+//! intervals that grow for as long as a document keeps changing.
+//!
+//! With several pages connected, the elements are those of the page whose stage size counts.
+//! They are kept when that page was the last to leave, as the size is. A report names the epoch
+//! and the revision of the scene it was made of, and is dropped when the surface has gone or has
+//! been given another document or another place since. The elements of a surface are forgotten
+//! as soon as its document is replaced, and are unknown until a page has reported the new one's.
+//!
+//! In text mode a click or a tap on the stage stands in for pointing at it. The page sends
+//! `point`, the server finds what lies there on that page and answers every page with a
+//! `highlight` of it, and the runtime is given the [`Pointing`] on [`Shell::input`]. A page that
+//! is pointed at is the one the person is looking at, so it is the page whose stage and elements
+//! count from then on.
 //!
 //! # Isolation
 //!
@@ -66,7 +90,12 @@
 //!
 //! The channel that carries html into a frame is within reach of the document's own scripts.
 //! The page believes nothing that arrives on it: the most a document can do there is decide
-//! when it replaces the document before it, within a time limit, or have itself loaded again.
+//! when it replaces the document before it, within a time limit, have itself loaded again, or
+//! say of itself that it draws what it does not. What it says it draws is attributed to the
+//! frame it came from, cut off at that surface's edges and at a fixed number of elements with
+//! labels of a fixed length, and passed on at most twice a second, or once more when someone
+//! presses on the surface. A document that sends more messages than an honest one ever would is
+//! no longer listened to.
 //!
 //! The server refuses every request, for the page or the socket, whose `Host` is not the address
 //! it is bound to, a loopback address or `localhost`, on its own port. A page on some other site
@@ -83,10 +112,13 @@
 mod error;
 mod feed;
 mod host;
+mod pages;
 mod protocol;
 mod server;
+mod view;
 
 pub use error::ShellError;
-pub use protocol::{Caption, ClientMessage, ServerMessage, StageSize};
+pub use protocol::{Caption, ClientMessage, PersonInput, Pointing, ServerMessage, StageSize};
 pub use server::{Shell, ShellConfig, ShellHandle};
 pub use tabula_live::Speaker;
+pub use view::{Color, Element, ElementKind, Found, Point, SurfaceView, View};

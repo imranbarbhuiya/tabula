@@ -316,7 +316,7 @@ export async function scripted({ context, report, binary, shot }) {
           async ({ whole, scene }) => {
             const { Stage } = await import("/stage.js");
             const root = document.body.appendChild(document.createElement("div"));
-            const stage = new Stage(root, () => {});
+            const stage = new Stage(root, () => {}, () => true);
             const raise = [{ op: "raise", id: "kept" }];
             const outcome = (act) => {
               try {

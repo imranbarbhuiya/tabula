@@ -81,6 +81,12 @@ function startExample(binary) {
         .split("\n")
         .filter((line) => line.startsWith("writer: "))
         .map((line) => line.slice("writer: ".length)),
+    /** What was new to the front model in each request, in the order they were made. */
+    frontTold: () =>
+      printed
+        .split("\n")
+        .filter((line) => line.startsWith("front: "))
+        .map((line) => JSON.parse(line.slice("front: ".length))),
     exitCode: () => child.exitCode,
     async stop() {
       child.kill("SIGTERM");
@@ -367,6 +373,106 @@ async function check(context, report, url, example, shot) {
           `across ${held.length} states of the surface exactly one frame was visible: ${alwaysOne}, old and new overlapped: ${overlapped}`,
           `${document.state}, marked as fitted: ${document.fitted}, ${document.steps} steps, ${Math.round(heightBefore)} px tall before and ${Math.round(heightAfter)} px now, viewport ${document.width} wide`,
         ].join("; "),
+      };
+    },
+  );
+
+  // --- pointing at a step, and a line about it -------------------------------------------------
+  const STEP = "Warm the pot, then pour that water away.";
+  const fitted = await fittedGuide();
+  /** Where the step's words are on the page. */
+  const stepOnPage = async (frame) => {
+    const [left, top, width, height] = await frame.evaluate((step) => {
+      const item = [...document.querySelectorAll("li")].find((candidate) => candidate.textContent === step);
+      const range = document.createRange();
+      range.selectNodeContents(item);
+      const rect = range.getBoundingClientRect();
+      return [rect.left, rect.top, rect.width, rect.height];
+    }, STEP);
+    const [x, y] = (await snapshot(page)).surfaces.find((surface) => surface.id === "guide").rect;
+    return [x + left, y + top, width, height];
+  };
+  /** The highlight on the page once it is fully drawn, with its edge taken off. */
+  const marked = async (by) => {
+    const drawn = await page.waitForFunction((who) => {
+      const mark = document.querySelector(`.highlight[data-by="${who}"]`);
+      return mark && Number(getComputedStyle(mark).opacity) > 0.95 ? mark : null;
+    }, by);
+    return drawn.evaluate((mark) => {
+      const reach = Number.parseFloat(getComputedStyle(mark).paddingLeft);
+      const parent = mark.parentElement.getBoundingClientRect();
+      return {
+        surface: mark.parentElement.dataset.surface,
+        rect: [
+          parent.left + mark.offsetLeft + reach,
+          parent.top + mark.offsetTop + reach,
+          mark.offsetWidth - 2 * reach,
+          mark.offsetHeight - 2 * reach,
+        ],
+      };
+    });
+  };
+  /** Whether a mark is around the step: its words, and the number that stands before them. */
+  const isAround = (mark, [left, top, width, height]) =>
+    mark.surface === "guide" &&
+    near(mark.rect[1], top, 1.5) &&
+    near(mark.rect[3], height, 1.5) &&
+    mark.rect[0] < left &&
+    mark.rect[0] > left - 60 &&
+    near(mark.rect[0] + mark.rect[2], left + width, 1.5);
+
+  await said(page, "model", "The timer is running.");
+  const requestsBefore = example.frontTold().length;
+  await report.attempt(
+    "a click on a step marks it, and the front model is not asked anything for it",
+    "a highlight around the step, and no request in the second and a half after the click",
+    async () => {
+      const step = await stepOnPage(fitted.frame);
+      await page.mouse.click(step[0] + step[2] / 2, step[1] + step[3] / 2);
+      const mark = await marked("user");
+      await shot(page, "agent-03b-pointed-at-a-step");
+      await new Promise((resolved) => setTimeout(resolved, 1500));
+      const asked = example.frontTold().length - requestsBefore;
+      return {
+        ok: isAround(mark, step) && asked === 0,
+        seen: `the step at ${rounded(step)}, the highlight at ${rounded(mark.rect)}; requests since: ${asked}`,
+      };
+    },
+  );
+
+  await report.attempt(
+    "the line typed next, without a click on the input, reaches the front model together with what was clicked",
+    "one request that names the step and then says the line, and a caption of the line alone",
+    async () => {
+      await page.keyboard.type("make this one green");
+      await page.keyboard.press("Enter");
+      await said(page, "user", "make this one green");
+      const told = await until("the front model to be asked", () => example.frontTold()[requestsBefore]);
+      const pattern =
+        /^<pointing>Just before saying this, the person pointed at list item "(.+)" \(element \d+ on surface `guide`\), at x 0\.\d\d, y 0\.\d\d of the screen\.<\/pointing>\nmake this one green$/;
+      return { ok: pattern.exec(told)?.[1] === STEP, seen: JSON.stringify(told) };
+    },
+  );
+
+  await report.attempt(
+    "the model points the same step out by its number, and the writer changes that step and no other",
+    "the model's highlight around the step, then a new guide in which only that step is green, still fitted and with five steps",
+    async () => {
+      const step = await stepOnPage(fitted.frame);
+      const mark = await marked("model");
+      await shot(page, "agent-03c-this-one");
+      await said(page, "model", "Green now.");
+      const changed = await frameAfter(page, "guide", fitted.serial);
+      await changed.frame.waitForFunction((want) => document.body?.dataset.finished === want, FINISHED);
+      const steps = await changed.frame.evaluate(() =>
+        [...document.querySelectorAll("li")].map((item) => [item.textContent, getComputedStyle(item).color]),
+      );
+      const kept = await changed.frame.evaluate(() => document.body.dataset.fitted ?? null);
+      const green = steps.filter(([, color]) => color === "rgb(110, 231, 183)").map(([text]) => text);
+      await shot(page, "agent-03d-green-step");
+      return {
+        ok: isAround(mark, step) && steps.length === 5 && green.length === 1 && green[0] === STEP && kept === "true",
+        seen: `the model's highlight at ${rounded(mark.rect)} for the step at ${rounded(step)}; of ${steps.length} steps in green: ${green.join(" | ")}; still the fitted guide: ${kept}`,
       };
     },
   );

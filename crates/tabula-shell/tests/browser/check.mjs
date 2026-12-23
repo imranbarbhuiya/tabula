@@ -9,6 +9,7 @@
 // temporary directory. Exits 0 when every check passed, 1 when one failed, and 2 when the
 // browser or the demo could not be started, in which case nothing was checked.
 import { join } from "node:path";
+import { elements } from "./elements.mjs";
 import { artifactsDirectory, demoBinary, launch, loadPlaywright, Report } from "./harness.mjs";
 import { host } from "./host.mjs";
 import { isolation } from "./isolation.mjs";
@@ -29,6 +30,7 @@ import { walk } from "./walk.mjs";
 const PARTS = [
   ["the demo, step by step", walk],
   ["scenes played by the check", scripted],
+  ["what is drawn, and pointing at it", elements],
   ["what a surface can reach", isolation],
   ["the name the server answers to", host],
 ];

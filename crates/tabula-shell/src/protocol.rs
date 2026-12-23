@@ -2,7 +2,9 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 use tabula_live::Speaker;
-use tabula_scene::{Op, Revision, Scene};
+use tabula_scene::{Op, Region, Revision, Scene, SurfaceId};
+
+use crate::view::{Element, Found, Point};
 
 /// A line of subtitles.
 ///
@@ -31,6 +33,26 @@ impl StageSize {
     pub fn aspect(self) -> f64 {
         f64::from(self.width) / f64::from(self.height)
     }
+}
+
+/// Something the person did on a page in text mode.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PersonInput {
+    /// A line they typed.
+    Line(String),
+    /// A place on the stage they clicked or tapped, which stands in for pointing at it.
+    Pointing(Pointing),
+}
+
+/// A place on the stage that the person pointed at, and what it stood for on the page they were
+/// looking at when they did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pointing {
+    pub at: Point,
+    /// The topmost surface there.
+    pub surface: Option<SurfaceId>,
+    /// As [`View::at`](crate::View::at) gives it, the likeliest first.
+    pub found: Vec<Found>,
 }
 
 /// What the server sends to a page.
@@ -74,6 +96,17 @@ pub enum ServerMessage<'a> {
         #[serde(deserialize_with = "Option::deserialize")]
         text: Option<String>,
     },
+    /// Draws attention to a part of a surface for a moment. The page draws it on top of the
+    /// surface's document, which has no part in it, and lets it fade. It goes with the surface
+    /// and with the document it was drawn over, and a surface that lies on top hides it. A page that connects later is not sent it.
+    Highlight {
+        /// Who is pointing. What the person pointed at themselves is marked briefly, and what
+        /// the model points out stays for as long as it takes to say a sentence about it.
+        by: Speaker,
+        surface: SurfaceId,
+        /// In shares of the stage.
+        bounds: Region,
+    },
     /// Text mode has ended, so the page takes its single-line input away. Sent when that
     /// happens after `hello`, and it does not start again. A page that connects later is told
     /// in its `hello`.
@@ -82,7 +115,7 @@ pub enum ServerMessage<'a> {
 }
 
 /// What a page sends to the server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClientMessage {
     /// A line typed into the input. Refused when text mode is off.
@@ -91,4 +124,20 @@ pub enum ClientMessage {
     /// size changes. One that is not at least a pixel each way is refused, and so is one with
     /// a side longer than the `max_stage_side` of the greeting.
     Stage(StageSize),
+    /// Everything on one surface that a person could mean when they point, in the order of its
+    /// document. It replaces what the page said of that surface before.
+    ///
+    /// `epoch` and `revision` are those of the scene the page was showing. A report of a
+    /// document or a place that the surface no longer has is dropped, and so is one of a surface
+    /// that has gone: the page may have sent it before it could know. What goes past the limits
+    /// of a report is left out of it.
+    Elements {
+        epoch: String,
+        revision: Revision,
+        surface: SurfaceId,
+        elements: Vec<Element>,
+    },
+    /// The person clicked or tapped the stage. Refused when text mode is off, and when the
+    /// place is not on the stage.
+    Point(Point),
 }

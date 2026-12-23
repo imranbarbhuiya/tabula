@@ -2,6 +2,8 @@ import { WebSurface } from "./surface.js";
 
 /**
  * @typedef {import("./surface.js").Placement} Placement
+ * @typedef {import("./surface.js").Drawn} Drawn
+ * @typedef {import("./surface.js").Bounds} Bounds
  * @typedef {{kind: "web", html: string, streaming?: boolean} | {kind: "client", app_id: string}} Content
  * @typedef {{id: string, title: string, content: Content, placement: Placement}} Surface
  * @typedef {{revision: number, surfaces: Surface[], focus: string | null}} Scene
@@ -42,6 +44,7 @@ export class Stage {
   #epoch = null;
   #root;
   #releaseFocus;
+  #report;
 
   /** The revision of the scene on screen, or -1 before the first scene. */
   revision = -1;
@@ -49,10 +52,13 @@ export class Stage {
   /**
    * @param {HTMLElement} root
    * @param {() => void} releaseFocus Called when the scene focuses nothing the page draws.
+   * @param {(message: {epoch: string, revision: number, surface: string, elements: Drawn[]}) => boolean} report
+   *   Tells the server what is drawn on a surface, and says whether it was told.
    */
-  constructor(root, releaseFocus) {
+  constructor(root, releaseFocus, report) {
     this.#root = root;
     this.#releaseFocus = releaseFocus;
+    this.#report = report;
   }
 
   /**
@@ -117,6 +123,32 @@ export class Stage {
       throw error;
     }
     this.revision = revision;
+  }
+
+  /** Reports what every surface draws, for a server that may not have been told. */
+  reportAgain() {
+    for (const entry of this.#entries) entry.view?.reportAgain();
+  }
+
+  /**
+   * Has the topmost surface at a place on the page say what it draws at this moment.
+   *
+   * @param {EventTarget | null} target What the place belongs to.
+   */
+  refresh(target) {
+    const box = target instanceof Element ? target.closest(".surface") : null;
+    this.#entries.find((entry) => entry.view?.box === box)?.view?.refresh();
+  }
+
+  /**
+   * Marks a part of a surface, unless the surface has gone.
+   *
+   * @param {string} id
+   * @param {"user" | "model"} by
+   * @param {Bounds} bounds
+   */
+  highlight(id, by, bounds) {
+    this.#entries.find((entry) => entry.id === id)?.view?.highlight(by, bounds);
   }
 
   /** @param {Op} op */
@@ -203,7 +235,10 @@ export class Stage {
     }
     const { html, streaming = false } = content;
     if (!entry.view) {
-      entry.view = new WebSurface(this.#root, { ...entry, html, streaming });
+      const report = (/** @type {Drawn[]} */ elements) =>
+        this.#epoch !== null &&
+        this.#report({ epoch: this.#epoch, revision: this.revision, surface: entry.id, elements });
+      entry.view = new WebSurface(this.#root, { ...entry, html, streaming }, report);
     } else if (fresh) {
       entry.view.replace(html, streaming);
     } else {

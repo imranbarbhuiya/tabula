@@ -52,6 +52,72 @@ body {
   pointer-events: none;
 }
 
+/*
+ * In text mode a click stands in for pointing, so it has to reach the stage. A document is told
+ * that it has no mouse, and has none.
+ */
+:root[data-text-line="true"] .surface > iframe {
+  pointer-events: none;
+}
+
+/* What is being pointed at. The dark line around the light one keeps it seen on any document. */
+.highlight {
+  --reach: 0.7vmin;
+  --lasts: 1.3s;
+  position: absolute;
+  box-sizing: content-box;
+  margin: calc(-1 * var(--reach));
+  padding: var(--reach);
+  border-radius: 1.1vmin;
+  background: rgb(255 255 255 / 0.07);
+  box-shadow:
+    inset 0 0 0 0.45vmin #fbbf24,
+    0 0 0 0.25vmin rgb(0 0 0 / 0.65);
+  pointer-events: none;
+  animation:
+    highlight-appears 0.15s ease-out,
+    highlight-fades 0.6s ease-in var(--lasts) forwards;
+}
+
+/* Long enough for a sentence about it. */
+.highlight[data-by="model"] {
+  --lasts: 6s;
+}
+
+@keyframes highlight-appears {
+  from {
+    opacity: 0;
+    transform: scale(1.03);
+  }
+}
+
+@keyframes highlight-fades {
+  to {
+    opacity: 0;
+  }
+}
+
+/* Where the stage was clicked, over every surface. */
+.pointed {
+  position: absolute;
+  z-index: 1000;
+  width: 2.4vmin;
+  height: 2.4vmin;
+  margin: -1.2vmin;
+  border-radius: 50%;
+  background: rgb(251 191 36 / 0.55);
+  box-shadow: 0 0 0 0.25vmin rgb(0 0 0 / 0.5);
+  pointer-events: none;
+  animation: pointed 0.6s ease-out forwards;
+}
+
+@keyframes pointed {
+  to {
+    opacity: 0;
+    transform: scale(1.8);
+  }
+}
+
 #overlay {
   position: fixed;
   inset: auto 0 0;
