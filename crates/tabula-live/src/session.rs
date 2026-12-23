@@ -1,3 +1,5 @@
+use std::pin::Pin;
+
 use tokio::sync::mpsc;
 
 use crate::{Event, Input, LiveError, SessionConfig};
@@ -10,7 +12,8 @@ use crate::{Event, Input, LiveError, SessionConfig};
 ///
 /// `events` yields `Ok` for as long as the session is live. A clean close
 /// ends the stream with `None`. A failure arrives as a single `Err`, which is
-/// always the last item before the stream ends.
+/// always the last item before the stream ends. A session that lasted as long
+/// as its provider allows ends that way too, with [`LiveError::Expired`].
 #[derive(Debug)]
 pub struct Session {
     pub inputs: mpsc::Sender<Input>,
@@ -29,9 +32,12 @@ impl Session {
     }
 }
 
-pub trait Provider {
-    fn connect(
-        &self,
-        config: SessionConfig,
-    ) -> impl Future<Output = Result<Session, LiveError>> + Send;
+/// What [`Provider::connect`] returns.
+pub type ProviderFuture<'a> = Pin<Box<dyn Future<Output = Result<Session, LiveError>> + Send + 'a>>;
+
+/// A live model behind any provider. The trait is dyn-compatible, so
+/// providers of different types can be held as `Box<dyn Provider>` or
+/// `Arc<dyn Provider>` and shared between tasks.
+pub trait Provider: Send + Sync {
+    fn connect(&self, config: SessionConfig) -> ProviderFuture<'_>;
 }

@@ -11,14 +11,14 @@ use tabula_agent::{
     Runtime, RuntimeError, TextProvider, Trouble, WRITER_INSTRUCTIONS, Writer, serve,
     session_config,
 };
-use tabula_live::{LiveError, Provider};
+use tabula_live::{Event, Input, LiveError, Provider, Session};
 use tabula_model::{
     Block, Model, ModelError, Request, ScriptedModel, ScriptedResponse, StopReason, StreamItem,
 };
 use tabula_scene::{Content, Op, Patch, Placement, Region, Scene, Surface, SurfaceId};
 use tabula_shell::{Caption, ServerMessage, Shell, ShellConfig, Speaker};
 use tokio::net::TcpStream;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 use tokio_tungstenite::tungstenite::Message;
@@ -3694,6 +3694,191 @@ async fn troubles_are_told_to_whoever_runs_the_runtime() {
     assert_eq!(
         troubles[0].to_string(),
         "writing the document of surface `guide` failed: the model provider is overloaded: busy"
+    );
+    drop(shell);
+}
+
+/// A runtime whose session a test plays by hand: it sends the events and sees every input the
+/// moment the runtime sends it.
+struct ByHand {
+    shell: Shell,
+    page: Page,
+    events: mpsc::Sender<Result<Event, LiveError>>,
+    inputs: mpsc::Receiver<Input>,
+    /// Sends into the session as the runtime does, to fill it.
+    filler: mpsc::Sender<Input>,
+    runtime: JoinHandle<Result<(), RuntimeError>>,
+}
+
+impl ByHand {
+    /// Starts one whose session has room for a single input that has not been read.
+    async fn start(writer: Paced) -> Self {
+        let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
+        let mut shell = Shell::bind(any_port, ShellConfig { text_mode: true })
+            .await
+            .unwrap();
+        let lines = shell.lines.take().expect("text mode is on");
+        let (filler, inputs) = mpsc::channel(1);
+        let (events, received) = mpsc::channel(16);
+        let session = Session {
+            inputs: filler.clone(),
+            events: received,
+        };
+        let writer = Writer::new(writer).with_retry(NO_DELAY);
+        let runtime = Runtime::new(session, shell.handle.clone(), lines, writer);
+        let runtime = tokio::spawn(runtime.run());
+        let page = Page::connect(shell.local_addr()).await;
+        Self {
+            shell,
+            page,
+            events,
+            inputs,
+            filler,
+            runtime,
+        }
+    }
+
+    async fn emit(&self, event: Event) {
+        self.events.send(Ok(event)).await.unwrap();
+    }
+
+    async fn call_for_a_guide(&self) {
+        let StreamItem::ToolCall(call) = open_guide("call_1") else {
+            unreachable!("a call is a call");
+        };
+        self.emit(Event::ToolCall {
+            call_id: call.id,
+            name: call.name,
+            arguments: call.arguments,
+        })
+        .await;
+    }
+
+    /// Cancels the call for the guide, and returns once the runtime has taken that in.
+    async fn cancel(&mut self) {
+        self.emit(Event::ToolCallCancelled {
+            call_id: "call_1".to_owned(),
+        })
+        .await;
+        self.emit(Event::Transcript {
+            speaker: tabula_live::Speaker::Model,
+            text: "All right.".to_owned(),
+            is_final: true,
+        })
+        .await;
+        self.page.hears(Speaker::Model, "All right.").await;
+    }
+
+    async fn next_input(&mut self) -> Input {
+        tokio::time::timeout(PATIENCE, self.inputs.recv())
+            .await
+            .expect("the runtime should send an input")
+            .expect("the runtime should still be running")
+    }
+
+    /// Has the document written to its end, and checks that this is the next thing the
+    /// session hears of.
+    async fn finish_the_guide(mut self, pen: Pen) {
+        pen.write(GUIDE).await;
+        pen.finish(StopReason::EndTurn).await;
+        self.page
+            .until("the guide to be finished", |page| {
+                page.shows("guide", GUIDE)
+            })
+            .await;
+        assert_eq!(
+            self.next_input().await,
+            Input::Notice("The document for surface `guide` is finished and on screen.".to_owned())
+        );
+        self.shell.shutdown().await;
+        self.runtime.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_result_of_a_call_cancelled_before_it_was_sent_is_withheld_and_its_document_written() {
+    let writer = Paced::default();
+    let pen = writer.response();
+    let mut session = ByHand::start(writer).await;
+    session.filler.send(Input::Interrupt).await.unwrap();
+    session.call_for_a_guide().await;
+    session
+        .page
+        .until("the surface to open", |page| page.is_writing("guide", ""))
+        .await;
+
+    session.cancel().await;
+
+    assert_eq!(session.next_input().await, Input::Interrupt);
+    session.finish_the_guide(pen).await;
+}
+
+#[tokio::test]
+async fn a_call_cancelled_after_its_result_was_sent_leaves_its_document_being_written() {
+    let writer = Paced::default();
+    let pen = writer.response();
+    let mut session = ByHand::start(writer).await;
+    session.call_for_a_guide().await;
+    assert!(matches!(
+        session.next_input().await,
+        Input::ToolResult { call_id, .. } if call_id == "call_1"
+    ));
+
+    session.cancel().await;
+
+    assert!(session.page.is_writing("guide", ""));
+    session.finish_the_guide(pen).await;
+}
+
+#[tokio::test]
+async fn only_the_result_of_the_cancelled_call_is_withheld() {
+    let mut session = ByHand::start(Paced::default()).await;
+    session.filler.send(Input::Interrupt).await.unwrap();
+    for call_id in ["call_1", "call_2"] {
+        session
+            .emit(Event::ToolCall {
+                call_id: call_id.to_owned(),
+                name: "look_at_screen".to_owned(),
+                arguments: json!({}),
+            })
+            .await;
+    }
+
+    session.cancel().await;
+
+    assert_eq!(session.next_input().await, Input::Interrupt);
+    assert!(matches!(
+        session.next_input().await,
+        Input::ToolResult { call_id, .. } if call_id == "call_2"
+    ));
+}
+
+#[tokio::test]
+async fn a_session_that_lasted_as_long_as_it_may_is_not_called_unreachable() {
+    let session = ByHand::start(Paced::default()).await;
+    let ByHand {
+        mut page,
+        events,
+        runtime,
+        shell,
+        ..
+    } = session;
+
+    events.send(Err(LiveError::Expired)).await.unwrap();
+
+    page.until("the person to be told", |page| page.standing.is_some())
+        .await;
+    assert_eq!(
+        page.standing.as_deref(),
+        Some(
+            "We have talked for as long as I can in one go, so I can't answer. Start me again to \
+             go on."
+        )
+    );
+    let ended = runtime.await.unwrap();
+    assert!(
+        matches!(&ended, Err(RuntimeError::Session(LiveError::Expired))),
+        "got {ended:?}"
     );
     drop(shell);
 }

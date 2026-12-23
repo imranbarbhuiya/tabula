@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -6,7 +7,7 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::{Event, Input, LiveError, Provider, Session, SessionConfig};
+use crate::{Event, Input, LiveError, Provider, ProviderFuture, Session, SessionConfig};
 
 /// How many sent inputs may wait for the script to reach their steps.
 const INPUT_CAPACITY: usize = 64;
@@ -18,6 +19,19 @@ const INPUT_CAPACITY: usize = 64;
 #[serde(deny_unknown_fields)]
 pub struct Script {
     pub steps: Vec<Step>,
+    /// The media that flow in for as long as the session lasts, such as those
+    /// of an open microphone. A frame of one of these is taken and dropped
+    /// whenever it is not what an `expect` step is waiting for. Frames of any
+    /// other kind need a step each, like every other input.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub streams: Vec<Media>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Media {
+    Audio,
+    Video,
 }
 
 impl Script {
@@ -29,7 +43,8 @@ impl Script {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Step {
-    /// Wait for the next input and fail the session unless it matches.
+    /// Wait for the next input that is not dropped and fail the session
+    /// unless it matches.
     Expect(Matcher),
     Emit(Event),
 }
@@ -88,6 +103,10 @@ impl Matcher {
             _ => false,
         }
     }
+
+    fn names_call(&self, id: &str) -> bool {
+        matches!(self, Self::ToolResult { call_id, .. } if call_id == id)
+    }
 }
 
 impl fmt::Display for Matcher {
@@ -126,11 +145,22 @@ impl fmt::Display for Matcher {
 ///   event has been emitted.
 /// - Otherwise the stream ends cleanly after the last step.
 ///
+/// Two kinds of input are dropped instead, at whichever step they are next in
+/// line, and the step goes on waiting:
+///
+/// - A frame of one of [`Script::streams`] that the step does not expect.
+/// - The result of a call that the script has cancelled by then, unless the
+///   step names that call. A consumer may have sent it before it learnt of
+///   the cancellation, and the script cannot tell that from one that did not
+///   heed it. Only the one result the call was still owed is dropped: a second
+///   is unexpected, and so is any for a call that was answered before it was
+///   cancelled or that the script never made.
+///
 /// An input is accepted when sending it succeeds and refused when sending it
-/// fails with [`LiveError::Closed`]. No accepted input goes unchecked, so an
-/// input the script does not expect is either refused or fails the session,
-/// and never passes silently. A session that has not failed accepts input
-/// until the script has played to its end and the consumer has received
+/// fails with [`LiveError::Closed`]. No accepted input goes unchecked, so any
+/// other input the script does not expect is either refused or fails the
+/// session, and never passes silently. A session that has not failed accepts
+/// input until the script has played to its end and the consumer has received
 /// every event, so when the input was sent decides which:
 ///
 /// - Sent before the consumer has received the last event of the script, it
@@ -161,10 +191,13 @@ impl Provider for ScriptedProvider {
     /// The session is played by a task on the tokio runtime that polls this
     /// future. Polled outside a runtime, it fails with
     /// [`LiveError::Connect`].
-    async fn connect(&self, _config: SessionConfig) -> Result<Session, LiveError> {
-        let runtime = Handle::try_current().map_err(|error| LiveError::Connect(Box::new(error)))?;
-        let (session, _task) = spawn(self.script.clone(), &runtime);
-        Ok(session)
+    fn connect(&self, _config: SessionConfig) -> ProviderFuture<'_> {
+        Box::pin(async {
+            let runtime =
+                Handle::try_current().map_err(|error| LiveError::Connect(Box::new(error)))?;
+            let (session, _task) = spawn(self.script.clone(), &runtime);
+            Ok(session)
+        })
     }
 }
 
@@ -182,26 +215,91 @@ fn spawn(script: Script, runtime: &Handle) -> (Session, JoinHandle<()>) {
     (Session { inputs, events }, task)
 }
 
+/// Knows which inputs are dropped when no step expects them.
+#[derive(Default)]
+struct Droppable {
+    streams: Vec<Media>,
+    /// Calls the script has made that are neither answered nor cancelled.
+    open_calls: HashSet<String>,
+    /// Calls the script has cancelled whose result may still arrive.
+    cancelled_calls: HashSet<String>,
+}
+
+impl Droppable {
+    fn emitting(&mut self, event: &Event) {
+        match event {
+            Event::ToolCall { call_id, .. } => {
+                self.cancelled_calls.remove(call_id);
+                self.open_calls.insert(call_id.clone());
+            }
+            Event::ToolCallCancelled { call_id } => {
+                if let Some(call_id) = self.open_calls.take(call_id) {
+                    self.cancelled_calls.insert(call_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Takes note of an input that a step expected.
+    fn expected(&mut self, input: &Input) {
+        if let Input::ToolResult { call_id, .. } = input {
+            self.open_calls.remove(call_id);
+            self.cancelled_calls.remove(call_id);
+        }
+    }
+
+    /// Whether to drop an input that is not the one `waiting` expects, if a
+    /// step is waiting at all.
+    fn drops(&mut self, input: &Input, waiting: Option<&Matcher>) -> bool {
+        match input {
+            Input::Audio(_) => self.streams.contains(&Media::Audio),
+            Input::Video(_) => self.streams.contains(&Media::Video),
+            Input::ToolResult { call_id, .. } => {
+                !waiting.is_some_and(|expected| expected.names_call(call_id))
+                    && self.cancelled_calls.remove(call_id)
+            }
+            Input::Text(_) | Input::Interrupt | Input::Notice(_) => false,
+        }
+    }
+}
+
 async fn play(
     script: Script,
     mut inputs: mpsc::Receiver<Input>,
     events: mpsc::Sender<Result<Event, LiveError>>,
 ) {
+    let mut droppable = Droppable {
+        streams: script.streams,
+        ..Droppable::default()
+    };
     for (step, action) in script.steps.into_iter().enumerate() {
         match action {
             Step::Emit(event) => {
+                droppable.emitting(&event);
                 if events.send(Ok(event)).await.is_err() {
                     return;
                 }
             }
             Step::Expect(expected) => {
-                let received = tokio::select! {
-                    biased;
-                    () = events.closed() => return,
-                    received = inputs.recv() => received,
+                let received = loop {
+                    let received = tokio::select! {
+                        biased;
+                        () = events.closed() => return,
+                        received = inputs.recv() => received,
+                    };
+                    match received {
+                        Some(input)
+                            if !expected.matches(&input)
+                                && droppable.drops(&input, Some(&expected)) => {}
+                        received => break received,
+                    }
                 };
                 let error = match received {
-                    Some(input) if expected.matches(&input) => continue,
+                    Some(input) if expected.matches(&input) => {
+                        droppable.expected(&input);
+                        continue;
+                    }
                     Some(input) => LiveError::ScriptMismatch {
                         step,
                         expected,
@@ -217,19 +315,30 @@ async fn play(
             }
         }
     }
-    let surplus = tokio::select! {
-        biased;
-        received = inputs.recv() => received,
-        // Every permit is free only once the consumer has received every
-        // event, and until then an input is still accepted and reported.
-        delivered = events.reserve_many(events.max_capacity()) => {
-            if delivered.is_err() {
-                return;
+    let mut accepting = true;
+    let surplus = loop {
+        let received = tokio::select! {
+            // Looked at first, so that media which never pause cannot keep
+            // the session from ending.
+            biased;
+            // Every permit is free only once the consumer has received every
+            // event, and until then an input is still accepted and checked.
+            delivered = events.reserve_many(events.max_capacity()), if accepting => {
+                if delivered.is_err() {
+                    return;
+                }
+                // Closing before the last look leaves no moment at which a
+                // send succeeds unseen: those that got in first are still
+                // received here.
+                inputs.close();
+                accepting = false;
+                continue;
             }
-            // Closing before the last look leaves no moment at which a send
-            // succeeds unseen: one that got in first is still received here.
-            inputs.close();
-            inputs.recv().await
+            received = inputs.recv() => received,
+        };
+        match received {
+            Some(input) if droppable.drops(&input, None) => {}
+            surplus => break surplus,
         }
     };
     // Same ordering as for the errors above.
@@ -253,6 +362,7 @@ mod tests {
         let (session, task) = spawn(
             Script {
                 steps: vec![Step::Expect(Matcher::Audio)],
+                ..Script::default()
             },
             &Handle::current(),
         );
@@ -267,6 +377,7 @@ mod tests {
         let (session, task) = spawn(
             Script {
                 steps: vec![Step::Expect(Matcher::Audio)],
+                ..Script::default()
             },
             &Handle::current(),
         );
@@ -281,7 +392,11 @@ mod tests {
     #[tokio::test]
     async fn task_ends_when_the_session_is_dropped_before_its_events_are_received() {
         let steps = vec![Step::Emit(Event::SpeechStarted); 2];
-        let (mut session, task) = spawn(Script { steps }, &Handle::current());
+        let script = Script {
+            steps,
+            ..Script::default()
+        };
+        let (mut session, task) = spawn(script, &Handle::current());
         // One received event proves the task is running; it has not finished
         // because the consumer has not received the other.
         assert!(matches!(

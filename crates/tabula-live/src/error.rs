@@ -10,6 +10,11 @@ pub enum LiveError {
     #[error("the live session failed")]
     Provider(#[source] Box<dyn Error + Send + Sync>),
 
+    /// The session lasted as long as its provider lets one last. Nothing went
+    /// wrong, and a new session can be connected.
+    #[error("the live session reached the longest it may last")]
+    Expired,
+
     /// The provider accepts no more input, so this one was not delivered.
     #[error("the live session is closed")]
     Closed,

@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use tabula_live::{
-    AudioFrame, Event, Input, Matcher, PixelFormat, Script, SessionConfig, Speaker, Step, ToolSpec,
-    VideoFrame,
+    AudioFrame, Event, Input, Matcher, Media, PixelFormat, Script, SessionConfig, Speaker, Step,
+    ToolSpec, VideoFrame,
 };
 
 const SCRIPT: &str = r#"{
@@ -57,6 +57,7 @@ fn script() -> Script {
                 is_final: false,
             }),
         ],
+        streams: Vec::new(),
     }
 }
 
@@ -121,6 +122,36 @@ fn a_notice_has_a_json_shape_of_its_own_as_an_input_and_as_a_step() {
 }
 
 #[test]
+fn a_cancelled_call_has_a_json_shape_of_its_own_as_an_event_and_as_a_step() {
+    let cancelled = Event::ToolCallCancelled {
+        call_id: "call_1".to_owned(),
+    };
+    let pinned = json!({ "tool_call_cancelled": { "call_id": "call_1" } });
+    assert_eq!(serde_json::to_value(&cancelled).unwrap(), pinned);
+    assert_eq!(serde_json::from_value::<Event>(pinned).unwrap(), cancelled);
+
+    let step = Step::Emit(cancelled);
+    let pinned = json!({ "emit": { "tool_call_cancelled": { "call_id": "call_1" } } });
+    assert_eq!(serde_json::to_value(&step).unwrap(), pinned);
+    assert_eq!(serde_json::from_value::<Step>(pinned).unwrap(), step);
+}
+
+#[test]
+fn a_script_names_the_media_that_stream() {
+    let script = Script {
+        steps: vec![Step::Expect(Matcher::Interrupt)],
+        streams: vec![Media::Audio, Media::Video],
+    };
+    let pinned = json!({
+        "steps": [{ "expect": "interrupt" }],
+        "streams": ["audio", "video"]
+    });
+
+    assert_eq!(serde_json::to_value(&script).unwrap(), pinned);
+    assert_eq!(serde_json::from_value::<Script>(pinned).unwrap(), script);
+}
+
+#[test]
 fn a_session_config_round_trips_through_its_json_shape() {
     let config = SessionConfig {
         instructions: "Be brief.".to_owned(),
@@ -162,6 +193,8 @@ fn a_misspelt_step_or_field_is_rejected() {
         r#"{ "steps": [{ "expects": "audio" }] }"#,
         r#"{ "steps": [{ "expect": { "tool_result": { "call_id": "call_1", "ouput": 1 } } }] }"#,
         r#"{ "steps": [], "name": "greeting" }"#,
+        r#"{ "steps": [], "streams": ["text"] }"#,
+        r#"{ "steps": [{ "emit": { "tool_call_cancelled": { "call_id": "call_1", "why": "" } } }] }"#,
     ] {
         assert!(Script::from_json(json).is_err(), "accepted {json}");
     }

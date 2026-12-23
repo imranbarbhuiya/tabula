@@ -251,11 +251,14 @@ pub enum Input {
     Video(VideoFrame),
     /// A typed line standing in for speech.
     Text(String),
+    /// The answer to an [`Event::ToolCall`], which has one at most, and none
+    /// once an [`Event::ToolCallCancelled`] for it has been received. A
+    /// provider drops a result that crossed that event on its way.
     ToolResult {
         call_id: String,
         output: Value,
     },
-    /// Cut the model off mid-speech.
+    /// Cut the model off mid-speech. Calls it has made still stand.
     Interrupt,
     /// Something the system tells the model that the user did not say and
     /// cannot see: work it started has finished or failed, a device was
@@ -304,7 +307,8 @@ pub enum Event {
     /// A chunk of the model's speech.
     Audio(AudioFrame),
     /// When `interrupted`, the model was cut off and speech audio that has
-    /// not been played yet should be discarded.
+    /// not been played yet should be discarded. Calls it has made still stand:
+    /// only [`Event::ToolCallCancelled`] takes one back.
     SpeechStopped {
         interrupted: bool,
     },
@@ -315,11 +319,29 @@ pub enum Event {
         text: String,
         is_final: bool,
     },
-    /// Answered with [`Input::ToolResult`] carrying the same `call_id`.
+    /// Answered with [`Input::ToolResult`] carrying the same `call_id`,
+    /// unless the call is cancelled first.
     ToolCall {
         call_id: String,
         name: String,
         arguments: Value,
+    },
+    /// An earlier call no longer stands, and the model waits for no result.
+    ///
+    /// From when it receives this, the consumer must not carry the call out
+    /// if it has not yet, and must not send its result, whether or not it
+    /// has. It need not undo what it has done, nor stop work the call
+    /// started: whether that still serves the user is the consumer's to
+    /// judge, and an [`Input::Notice`] can tell the model of it. A result
+    /// already sent needs nothing more. A `call_id` that is unknown or
+    /// already answered is ignored.
+    ///
+    /// A provider sends this only when the model or its service took the call
+    /// back, at most once for each call and never ahead of it. A user who
+    /// cuts in does not cancel a call by that alone. Whatever the service
+    /// still has to be told about the call is the provider's to say.
+    ToolCallCancelled {
+        call_id: String,
     },
 }
 

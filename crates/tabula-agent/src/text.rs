@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
-use tabula_live::{Event, Input, LiveError, Provider, Session, SessionConfig, Speaker};
+use tabula_live::{
+    Event, Input, LiveError, Provider, ProviderFuture, Session, SessionConfig, Speaker,
+};
 use tabula_model::{
     Block, Message, Model, ModelError, Request, Role, StopReason, StreamItem, ToolCall, ToolSpec,
 };
@@ -90,6 +92,8 @@ const NOTICE_FRAMING: &str = "A passage wrapped in <notice> tags is the system t
 ///   until then a failure or a refusal can still take it back.
 /// - [`Event::ToolCall`] for each call of a turn, once the turn has ended asking for them.
 /// - No [`Event::Audio`].
+/// - No [`Event::ToolCallCancelled`]. A call is passed on only once its turn has ended, and the
+///   conversation then needs its result whatever is typed or interrupted meanwhile.
 ///
 /// A request that fails in a way that allows it is sent again as the [`RetryPolicy`] says,
 /// which by default is six times over about a minute. Speech that was already under way is
@@ -164,46 +168,49 @@ impl Provider for TextProvider {
     ///
     /// The session is played by a task on the tokio runtime that polls this future. Polled
     /// outside a runtime, it fails with [`LiveError::Connect`].
-    async fn connect(&self, config: SessionConfig) -> Result<Session, LiveError> {
-        let runtime = Handle::try_current().map_err(|error| LiveError::Connect(Box::new(error)))?;
-        let (inputs, received) = mpsc::channel(INPUT_CAPACITY);
-        let (emitted, events) = mpsc::channel(EVENT_CAPACITY);
+    fn connect(&self, config: SessionConfig) -> ProviderFuture<'_> {
+        Box::pin(async move {
+            let runtime =
+                Handle::try_current().map_err(|error| LiveError::Connect(Box::new(error)))?;
+            let (inputs, received) = mpsc::channel(INPUT_CAPACITY);
+            let (emitted, events) = mpsc::channel(EVENT_CAPACITY);
 
-        let system = if config.instructions.is_empty() {
-            NOTICE_FRAMING.to_owned()
-        } else {
-            format!("{}\n\n{NOTICE_FRAMING}", config.instructions)
-        };
-        let tools = config
-            .tools
-            .into_iter()
-            .map(|tool| ToolSpec {
-                name: tool.name,
-                description: tool.description,
-                parameters: tool.parameters,
-            })
-            .collect();
-        runtime.spawn(
-            Conversation {
-                model: Arc::clone(&self.model),
-                system,
-                tools,
-                max_output_tokens: self.max_output_tokens,
-                retry: self.retry,
-                history: Vec::new(),
-                pending: Vec::new(),
-                unanswered: false,
-                open_calls: Vec::new(),
-                halted: false,
-                tool_turns_in_a_row: 0,
-                tool_turns_since_a_line: 0,
-                told_to_stop: false,
-                inputs: received,
-                events: emitted,
-            }
-            .run(),
-        );
-        Ok(Session { inputs, events })
+            let system = if config.instructions.is_empty() {
+                NOTICE_FRAMING.to_owned()
+            } else {
+                format!("{}\n\n{NOTICE_FRAMING}", config.instructions)
+            };
+            let tools = config
+                .tools
+                .into_iter()
+                .map(|tool| ToolSpec {
+                    name: tool.name,
+                    description: tool.description,
+                    parameters: tool.parameters,
+                })
+                .collect();
+            runtime.spawn(
+                Conversation {
+                    model: Arc::clone(&self.model),
+                    system,
+                    tools,
+                    max_output_tokens: self.max_output_tokens,
+                    retry: self.retry,
+                    history: Vec::new(),
+                    pending: Vec::new(),
+                    unanswered: false,
+                    open_calls: Vec::new(),
+                    halted: false,
+                    tool_turns_in_a_row: 0,
+                    tool_turns_since_a_line: 0,
+                    told_to_stop: false,
+                    inputs: received,
+                    events: emitted,
+                }
+                .run(),
+            );
+            Ok(Session { inputs, events })
+        })
     }
 }
 

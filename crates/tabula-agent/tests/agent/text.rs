@@ -166,6 +166,18 @@ async fn answer(session: &Session, call_id: &str, output: Value) {
 }
 
 #[tokio::test]
+async fn text_mode_is_one_of_the_providers_to_choose_from_at_run_time() {
+    let model = ScriptedModel::new([vec![text("Hello."), finish(StopReason::EndTurn)]]);
+    let provider: Box<dyn Provider> = Box::new(TextProvider::new(model).with_retry(NO_DELAY));
+    let mut session = provider.connect(config()).await.unwrap();
+
+    say(&session, "hello").await;
+
+    expect(&mut session, [heard("hello")]).await;
+    expect(&mut session, spoken(&["Hello."])).await;
+}
+
+#[tokio::test]
 async fn a_typed_line_is_answered_in_transcript_fragments() {
     let model = ScriptedModel::new([vec![
         text("Good "),

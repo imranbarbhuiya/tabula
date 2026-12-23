@@ -51,6 +51,10 @@ const FAILURE_NOTE: &str = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta c
 const SESSION_LOST: &str =
     "I can't reach the model I think with, so I can't answer. Start me again once that is fixed.";
 
+/// What the person is told when the session has lasted as long as one can.
+const SESSION_EXPIRED: &str =
+    "We have talked for as long as I can in one go, so I can't answer. Start me again to go on.";
+
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
     #[error("the session with the front model failed")]
@@ -102,6 +106,12 @@ impl fmt::Debug for Tell {
 /// document returns at once. A [`Writer`] then writes the document, each piece of it is
 /// applied to the scene as it arrives, and the session is sent an [`Input::Notice`] when the
 /// document is finished or has failed.
+///
+/// A call is carried out as soon as it arrives. One that is cancelled later has its result
+/// withheld if that is still waiting to be sent, and what it did stands. A document it asked for
+/// is written to its end and reported like any other: a surface that turns out unwanted is
+/// closed with one call, while one wiped at a passing "wait" would have to be written all over
+/// again. The next result the front model is given shows it the screen as it is.
 ///
 /// A document that fails never stays open. One that was to replace a complete document leaves
 /// that document on screen, or puts it back if the new one had started to arrive. One that
@@ -372,8 +382,12 @@ impl Runtime {
         };
         self.abandon_writing();
         ended.map_err(|error| {
+            let told = match &error {
+                LiveError::Expired => SESSION_EXPIRED,
+                _ => SESSION_LOST,
+            };
+            self.shell.standing(Some(told.to_owned()));
             let error = RuntimeError::Session(error);
-            self.shell.standing(Some(SESSION_LOST.to_owned()));
             (self.tell.0)(Trouble::SessionFailed {
                 detail: with_causes(&error),
             });
@@ -410,6 +424,11 @@ impl Runtime {
                     .unwrap_or_else(|refusal| json!({ "error": refusal }));
                 self.waiting
                     .push_back(Input::ToolResult { call_id, output });
+            }
+            Event::ToolCallCancelled { call_id: cancelled } => {
+                self.waiting.retain(|input| {
+                    !matches!(input, Input::ToolResult { call_id, .. } if *call_id == cancelled)
+                });
             }
         }
     }

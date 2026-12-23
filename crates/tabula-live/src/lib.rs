@@ -16,8 +16,8 @@ mod session;
 mod types;
 
 pub use error::LiveError;
-pub use scripted::{Matcher, Script, ScriptedProvider, Step};
-pub use session::{Provider, Session};
+pub use scripted::{Matcher, Media, Script, ScriptedProvider, Step};
+pub use session::{Provider, ProviderFuture, Session};
 pub use types::{
     AudioFrame, AudioFrameError, Event, Input, PixelFormat, SessionConfig, Speaker, ToolSpec,
     VideoFrame, VideoFrameError,

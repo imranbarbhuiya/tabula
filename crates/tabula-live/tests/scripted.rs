@@ -1,18 +1,80 @@
 use std::pin::pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use serde_json::json;
 use tabula_live::{
-    AudioFrame, Event, Input, LiveError, Matcher, PixelFormat, Provider, Script, ScriptedProvider,
-    Session, SessionConfig, Speaker, Step, VideoFrame,
+    AudioFrame, Event, Input, LiveError, Matcher, Media, PixelFormat, Provider, Script,
+    ScriptedProvider, Session, SessionConfig, Speaker, Step, VideoFrame,
 };
 use tokio::runtime::TryCurrentError;
 
 async fn connect(steps: Vec<Step>) -> Session {
-    ScriptedProvider::new(Script { steps })
-        .connect(SessionConfig::default())
-        .await
-        .expect("the scripted provider always connects")
+    connect_streaming(&[], steps).await
+}
+
+async fn connect_streaming(streams: &[Media], steps: Vec<Step>) -> Session {
+    ScriptedProvider::new(Script {
+        steps,
+        streams: streams.to_vec(),
+    })
+    .connect(SessionConfig::default())
+    .await
+    .expect("the scripted provider always connects")
+}
+
+fn audio() -> Input {
+    Input::Audio(AudioFrame::new(16_000, 1, vec![0; 320]).unwrap())
+}
+
+fn video() -> Input {
+    Input::Video(VideoFrame::new(1, 1, PixelFormat::Rgba8, vec![0, 0, 0, 255], 0).unwrap())
+}
+
+fn call(call_id: &str) -> Step {
+    Step::Emit(Event::ToolCall {
+        call_id: call_id.to_owned(),
+        name: "run_task".to_owned(),
+        arguments: json!({}),
+    })
+}
+
+fn cancel(call_id: &str) -> Step {
+    Step::Emit(Event::ToolCallCancelled {
+        call_id: call_id.to_owned(),
+    })
+}
+
+fn result_expected(call_id: &str) -> Step {
+    Step::Expect(Matcher::ToolResult {
+        call_id: call_id.to_owned(),
+        output: None,
+    })
+}
+
+fn result(call_id: &str) -> Input {
+    Input::ToolResult {
+        call_id: call_id.to_owned(),
+        output: json!("done"),
+    }
+}
+
+/// Sends every input, closes the input side and then reads the session to its end: the events,
+/// and the failure that ended it if one did. A script left waiting for more fails.
+async fn play(session: Session, sent: Vec<Input>) -> (Vec<Event>, Option<String>) {
+    let Session { inputs, mut events } = session;
+    for input in sent {
+        inputs.send(input).await.unwrap();
+    }
+    drop(inputs);
+    let mut played = Vec::new();
+    loop {
+        match events.recv().await {
+            Some(Ok(event)) => played.push(event),
+            Some(Err(error)) => return (played, Some(error.to_string())),
+            None => return (played, None),
+        }
+    }
 }
 
 fn model_says(text: &str) -> Event {
@@ -136,18 +198,8 @@ async fn media_and_interrupt_inputs_match_their_steps() {
     ])
     .await;
 
-    session
-        .send(Input::Audio(
-            AudioFrame::new(16_000, 1, vec![0; 320]).unwrap(),
-        ))
-        .await
-        .unwrap();
-    session
-        .send(Input::Video(
-            VideoFrame::new(1, 1, PixelFormat::Rgba8, vec![0, 0, 0, 255], 0).unwrap(),
-        ))
-        .await
-        .unwrap();
+    session.send(audio()).await.unwrap();
+    session.send(video()).await.unwrap();
     assert_eq!(next(&mut session).await, Event::SpeechStarted);
 
     session.send(Input::Interrupt).await.unwrap();
@@ -320,6 +372,7 @@ async fn the_end_of_the_script_closes_the_session_without_an_error() {
 async fn each_connection_plays_the_script_from_the_start() {
     let provider = ScriptedProvider::new(Script {
         steps: vec![Step::Emit(model_says("Hello."))],
+        ..Script::default()
     });
 
     for _ in 0..2 {
@@ -510,4 +563,252 @@ fn connecting_outside_a_runtime_is_a_connect_error() {
         .downcast_ref::<TryCurrentError>()
         .expect("the source should say that no runtime was found");
     assert!(missing_runtime.is_missing_context());
+}
+
+#[tokio::test]
+async fn a_provider_is_chosen_at_run_time_and_connected_on_another_task() {
+    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(Script {
+        steps: vec![Step::Emit(model_says("Hello."))],
+        ..Script::default()
+    }));
+
+    let connecting =
+        tokio::spawn(async move { provider.connect(SessionConfig::default()).await.unwrap() });
+    let mut session = connecting.await.unwrap();
+
+    assert_eq!(next(&mut session).await, model_says("Hello."));
+}
+
+#[tokio::test]
+async fn streaming_media_pass_wherever_no_step_expects_them() {
+    let session = connect_streaming(
+        &[Media::Audio, Media::Video],
+        vec![
+            Step::Expect(Matcher::Text("hello".to_owned())),
+            Step::Emit(model_says("Hello.")),
+            Step::Expect(Matcher::Interrupt),
+            Step::Emit(model_says("Yes?")),
+        ],
+    )
+    .await;
+
+    let played = play(
+        session,
+        vec![
+            audio(),
+            video(),
+            text("hello"),
+            audio(),
+            audio(),
+            Input::Interrupt,
+            video(),
+            audio(),
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        played,
+        (vec![model_says("Hello."), model_says("Yes?")], None)
+    );
+}
+
+#[tokio::test]
+async fn a_step_can_still_check_a_frame_of_media_that_stream() {
+    let steps = vec![
+        Step::Expect(Matcher::Video),
+        Step::Emit(model_says("I see you.")),
+        Step::Expect(Matcher::Text("hello".to_owned())),
+    ];
+    let streams = [Media::Audio, Media::Video];
+
+    let seen = connect_streaming(&streams, steps.clone()).await;
+    assert_eq!(
+        play(seen, vec![audio(), video(), video(), text("hello")]).await,
+        (vec![model_says("I see you.")], None)
+    );
+
+    let unseen = connect_streaming(&streams, steps).await;
+    assert_eq!(
+        play(unseen, vec![audio(), text("hello")]).await,
+        (
+            Vec::new(),
+            Some(r#"script step 0: expected a video frame, received text "hello""#.to_owned())
+        )
+    );
+}
+
+#[tokio::test]
+async fn only_the_media_a_script_names_stream() {
+    let waiting = connect_streaming(
+        &[Media::Audio],
+        vec![Step::Expect(Matcher::Text("hello".to_owned()))],
+    )
+    .await;
+    assert_eq!(
+        play(waiting, vec![audio(), video()]).await.1.as_deref(),
+        Some(r#"script step 0: expected text "hello", received a video frame (1x1 Rgba8)"#)
+    );
+
+    let over = connect_streaming(&[Media::Video], vec![Step::Emit(model_says("Hello."))]).await;
+    assert_eq!(
+        play(over, vec![video(), audio()]).await.1.as_deref(),
+        Some(
+            "the script expects no further input, received an audio frame (320 samples, 16000 Hz, 1 ch)"
+        )
+    );
+}
+
+#[tokio::test]
+async fn any_other_input_is_still_an_error_while_media_stream() {
+    for (stray, named) in [
+        (text("goodbye"), r#"text "goodbye""#),
+        (
+            result("call_1"),
+            r#"a tool result for call "call_1" with output "done""#,
+        ),
+        (Input::Interrupt, "an interrupt"),
+        (Input::Notice("done".to_owned()), r#"a notice "done""#),
+    ] {
+        let streams = [Media::Audio, Media::Video];
+        let expecting = vec![Step::Expect(Matcher::Text("hello".to_owned()))];
+
+        let waiting = connect_streaming(&streams, expecting).await;
+        let (_, failure) = play(waiting, vec![audio(), stray.clone(), audio()]).await;
+        assert_eq!(
+            failure,
+            Some(format!(
+                r#"script step 0: expected text "hello", received {named}"#
+            ))
+        );
+
+        let over = connect_streaming(&streams, vec![Step::Emit(model_says("Hello."))]).await;
+        let (_, failure) = play(over, vec![video(), stray, video()]).await;
+        assert_eq!(
+            failure,
+            Some(format!(
+                "the script expects no further input, received {named}"
+            ))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_script_ends_while_a_microphone_is_still_open() {
+    let Session { inputs, mut events } = connect_streaming(
+        &[Media::Audio],
+        vec![
+            Step::Expect(Matcher::Text("hello".to_owned())),
+            Step::Emit(model_says("Hello.")),
+        ],
+    )
+    .await;
+    let speaker = inputs.clone();
+    let microphone = tokio::spawn(async move { while inputs.send(audio()).await.is_ok() {} });
+
+    speaker.send(text("hello")).await.unwrap();
+
+    assert!(matches!(events.recv().await, Some(Ok(event)) if event == model_says("Hello.")));
+    assert!(events.recv().await.is_none());
+    microphone.await.unwrap();
+}
+
+#[tokio::test]
+async fn the_result_of_a_cancelled_call_is_dropped_wherever_it_arrives() {
+    let steps = vec![
+        call("call_1"),
+        cancel("call_1"),
+        call("call_2"),
+        result_expected("call_2"),
+        Step::Expect(Matcher::Text("thanks".to_owned())),
+        Step::Emit(model_says("Any time.")),
+    ];
+
+    for inputs in [
+        vec![result("call_2"), text("thanks")],
+        vec![result("call_1"), result("call_2"), text("thanks")],
+        vec![result("call_2"), result("call_1"), text("thanks")],
+        vec![result("call_2"), text("thanks"), result("call_1")],
+    ] {
+        let (events, failure) = play(connect(steps.clone()).await, inputs.clone()).await;
+        assert_eq!(failure, None, "for {inputs:?}");
+        assert_eq!(events.last(), Some(&model_says("Any time.")));
+    }
+}
+
+#[tokio::test]
+async fn only_the_one_result_a_cancelled_call_was_owed_is_dropped() {
+    let thanks = || Step::Expect(Matcher::Text("thanks".to_owned()));
+    let unexpected = Some(
+        r#"expected text "thanks", received a tool result for call "call_1" with output "done""#,
+    );
+    for (what, steps, inputs) in [
+        (
+            "a second result",
+            vec![call("call_1"), cancel("call_1"), thanks()],
+            vec![result("call_1"), result("call_1")],
+        ),
+        (
+            "a call answered before it was cancelled",
+            vec![
+                call("call_1"),
+                result_expected("call_1"),
+                cancel("call_1"),
+                thanks(),
+            ],
+            vec![result("call_1"), result("call_1")],
+        ),
+        (
+            "a result that a step took after the cancellation",
+            vec![
+                call("call_1"),
+                cancel("call_1"),
+                result_expected("call_1"),
+                thanks(),
+            ],
+            vec![result("call_1"), result("call_1")],
+        ),
+        (
+            "a call the script never made",
+            vec![cancel("call_1"), thanks()],
+            vec![result("call_1")],
+        ),
+        (
+            "a call that is cancelled only later",
+            vec![call("call_1"), thanks(), cancel("call_1")],
+            vec![result("call_1")],
+        ),
+        (
+            "a call made again under the same id",
+            vec![call("call_1"), cancel("call_1"), call("call_1"), thanks()],
+            vec![result("call_1")],
+        ),
+    ] {
+        let (_, failure) = play(connect(steps).await, inputs).await;
+        let failure = failure
+            .as_deref()
+            .and_then(|failure| failure.split_once(": "))
+            .map(|(_, failure)| failure);
+        assert_eq!(failure, unexpected, "for {what}");
+    }
+}
+
+#[tokio::test]
+async fn a_step_that_names_a_cancelled_call_checks_its_result() {
+    let session = connect(vec![
+        call("call_1"),
+        cancel("call_1"),
+        Step::Expect(Matcher::ToolResult {
+            call_id: "call_1".to_owned(),
+            output: Some(json!("failed")),
+        }),
+    ])
+    .await;
+
+    assert_eq!(
+        play(session, vec![result("call_1")]).await.1.as_deref(),
+        Some(
+            r#"script step 2: expected a tool result for call "call_1" with output "failed", received a tool result for call "call_1" with output "done""#
+        )
+    );
 }
