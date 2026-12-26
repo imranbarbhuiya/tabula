@@ -9,6 +9,13 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Each runner starts clean. Keep file and line numbers for failures without
+# writing incremental state or full debugger data for throwaway binaries.
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
 jobs:
   linux:
     runs-on: ubuntu-latest
@@ -53,11 +60,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: cargo build -p tabula-shell --example demo --locked
-      - name: Install Playwright and Chromium for this job
+      - name: Install Playwright and the Chromium headless shell
         working-directory: crates/tabula-shell/tests/browser
         run: |
           npm install --prefix . --no-save --no-package-lock playwright@1.64.1
-          npx playwright install --with-deps chromium
+          npx playwright install --with-deps --only-shell chromium
       - name: Let Chromium's sandbox create user namespaces where the runner restricts them
         run: |
           if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" = "1" ]; then
